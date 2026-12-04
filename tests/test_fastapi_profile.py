@@ -145,3 +145,17 @@ def test_emailstr_is_replaced_with_str():
     assert without_emailstr(code) == ("from pydantic import BaseModel, ConfigDict\n\n"
                                       "class UserCreate(BaseModel):\n    email: str\n")
     assert without_emailstr("from pydantic import EmailStr\nx: EmailStr\n") == "x: str\n"
+
+
+def test_typing_names_imported_from_the_wrong_module_are_moved():
+    """Seen with real qwen2.5-coder:3b: `from pydantic import BaseModel, Field, Optional`,
+    repeated unchanged by the fix prompt."""
+    from orchestrator.profiles.fastapi_crud.stack import typing_imports_fixed
+    code = "from pydantic import BaseModel, Field, Optional\n\nx: Optional[int] = None\n"
+    assert typing_imports_fixed(code) == (
+        "from typing import Optional\nfrom pydantic import BaseModel, Field\n\n"
+        "x: Optional[int] = None\n")
+    code = "from typing import List\nfrom pydantic import BaseModel, Optional\n"
+    assert typing_imports_fixed(code) == "from typing import List, Optional\nfrom pydantic import BaseModel\n"
+    ok = "from typing import Optional\nfrom pydantic import BaseModel\n"
+    assert typing_imports_fixed(ok) == ok

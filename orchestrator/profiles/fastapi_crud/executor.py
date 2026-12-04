@@ -229,6 +229,8 @@ class Executor:
         return True
 
     def _accept(self, node: Node, path: str, code: str) -> None:
+        if path.endswith(".py"):
+            code = stack.repair_known_mistakes(code)
         self._write(path, code)
         self.contracts.files[path]["api"] = extract_api(code)
         self.contracts.save()
@@ -239,5 +241,5 @@ class Executor:
         target = self.project_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
         if path.endswith(".py"):
-            content = stack.without_emailstr(content)
+            content = stack.repair_known_mistakes(content)
         target.write_text(content, encoding="utf-8")

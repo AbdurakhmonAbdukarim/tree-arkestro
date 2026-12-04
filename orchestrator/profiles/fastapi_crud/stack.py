@@ -30,6 +30,7 @@ RULES = """Stack rules:
 - Pydantic v2 only: `model_config = ConfigDict(from_attributes=True)`, `data.model_dump()`,
   `data.model_dump(exclude_unset=True)`. Never use `orm_mode`, `.dict()` or `from_orm`.
 - The id of every entity is `int`. Never use UUID, str or Long for ids.
+- `Optional`, `List` and other typing names come from `typing`, never from pydantic.
 - Email fields are plain `str`. Never use `EmailStr` (email-validator is not installed).
 - Import project code only from the modules listed under DEPENDENCIES, exactly as shown.
 - Database sessions come from `from app.database import get_db` and the type is
@@ -53,6 +54,46 @@ def without_emailstr(code: str) -> str:
             line = m.group(1) + ", ".join(names)
         lines.append(line)
     return re.sub(r"\bEmailStr\b", "str", "\n".join(lines))
+
+
+TYPING_NAMES = {"Optional", "List", "Dict", "Union", "Any", "Tuple", "Set", "Annotated",
+                "Literal", "Sequence", "Iterable", "Callable"}
+
+
+def typing_imports_fixed(code: str) -> str:
+    """Small models import typing names from the wrong module ("from pydantic import
+    BaseModel, Optional", seen with qwen2.5-coder:3b) and repeat it in fixes. Move them to
+    `from typing import ...`."""
+    moved, lines = [], []
+    for line in code.split("\n"):
+        m = re.match(r"(\s*)from ([\w.]+) import (.*)$", line)
+        if m and m.group(2) not in ("typing", "typing_extensions", "__future__") \
+                and "(" not in m.group(3):
+            names = [n.strip() for n in m.group(3).split(",") if n.strip()]
+            wrong = [n for n in names if n in TYPING_NAMES]
+            if wrong:
+                moved += [n for n in wrong if n not in moved]
+                keep = [n for n in names if n not in TYPING_NAMES]
+                if not keep:
+                    continue
+                line = f"{m.group(1)}from {m.group(2)} import {', '.join(keep)}"
+        lines.append(line)
+    if not moved:
+        return code
+    out = "\n".join(lines)
+    m = re.search(r"^from typing import (.*)$", out, re.M)
+    if m and "(" not in m.group(1):
+        have = [n.strip() for n in m.group(1).split(",") if n.strip()]
+        names = have + [n for n in moved if n not in have]
+        return out[:m.start()] + "from typing import " + ", ".join(names) + out[m.end():]
+    # after a leading `from __future__` line, if any, else at the top
+    fut = re.search(r"^from __future__ import .*\n", out, re.M)
+    at = fut.end() if fut else 0
+    return out[:at] + "from typing import " + ", ".join(moved) + "\n" + out[at:]
+
+
+def repair_known_mistakes(code: str) -> str:
+    return typing_imports_fixed(without_emailstr(code))
 
 
 # ---------------------------------------------------------------- fixed files
