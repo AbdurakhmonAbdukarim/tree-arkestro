@@ -134,3 +134,14 @@ def test_parse_json_reply_tolerates_prose():
     assert parse_json_reply('result: {"a": [1, 2]} done') == {"a": [1, 2]}
     with pytest.raises(ValueError):
         parse_json_reply("no json here")
+
+
+def test_emailstr_is_replaced_with_str():
+    """Seen with real qwen2.5-coder:3b: EmailStr needs email-validator, so the app failed
+    to import and no fix prompt could repair it."""
+    from orchestrator.profiles.fastapi_crud.stack import without_emailstr
+    code = ("from pydantic import BaseModel, EmailStr, ConfigDict\n\n"
+            "class UserCreate(BaseModel):\n    email: EmailStr\n")
+    assert without_emailstr(code) == ("from pydantic import BaseModel, ConfigDict\n\n"
+                                      "class UserCreate(BaseModel):\n    email: str\n")
+    assert without_emailstr("from pydantic import EmailStr\nx: EmailStr\n") == "x: str\n"

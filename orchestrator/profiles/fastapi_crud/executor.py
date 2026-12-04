@@ -238,4 +238,6 @@ class Executor:
     def _write(self, path: str, content: str) -> None:
         target = self.project_dir / path
         target.parent.mkdir(parents=True, exist_ok=True)
+        if path.endswith(".py"):
+            content = stack.without_emailstr(content)
         target.write_text(content, encoding="utf-8")

@@ -30,9 +30,29 @@ RULES = """Stack rules:
 - Pydantic v2 only: `model_config = ConfigDict(from_attributes=True)`, `data.model_dump()`,
   `data.model_dump(exclude_unset=True)`. Never use `orm_mode`, `.dict()` or `from_orm`.
 - The id of every entity is `int`. Never use UUID, str or Long for ids.
+- Email fields are plain `str`. Never use `EmailStr` (email-validator is not installed).
 - Import project code only from the modules listed under DEPENDENCIES, exactly as shown.
 - Database sessions come from `from app.database import get_db` and the type is
   `from sqlalchemy.orm import Session`."""
+
+
+def without_emailstr(code: str) -> str:
+    """EmailStr needs the email-validator package, which is not a dependency, so the app
+    fails at import time (seen with qwen2.5-coder:3b). No fix prompt can install a package:
+    replace it with str."""
+    if "EmailStr" not in code:
+        return code
+    lines = []
+    for line in code.split("\n"):
+        m = re.match(r"(\s*from pydantic import )(.*)$", line)
+        if m and "EmailStr" in m.group(2):
+            names = [n.strip() for n in m.group(2).strip("() ").split(",")]
+            names = [n for n in names if n and n != "EmailStr"]
+            if not names:
+                continue
+            line = m.group(1) + ", ".join(names)
+        lines.append(line)
+    return re.sub(r"\bEmailStr\b", "str", "\n".join(lines))
 
 
 # ---------------------------------------------------------------- fixed files
