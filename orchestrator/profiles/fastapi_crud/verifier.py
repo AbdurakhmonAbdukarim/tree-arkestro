@@ -106,6 +106,15 @@ class Verifier:
     def _blame_from_traceback(self, text: str, default: list[str]) -> list[str]:
         frames = re.findall(r'File "([^"]+)", line \d+', text)
         hits = []
+        # A module the error message itself names is the culprit, even when it is not in the
+        # traceback ("...update the response model <class 'app.schemas.user.UserCreate'>",
+        # raised while importing the router; seen with qwen2.5-coder:3b).
+        last = next((l for l in reversed(text.strip().splitlines()) if l.strip()), "")
+        for mod in re.findall(r"\bapp(?:\.\w+)+", last):
+            for p in self.generated:
+                if (mod == module_name(p) or mod.startswith(module_name(p) + ".")) \
+                        and p not in hits:
+                    hits.append(p)
         for f in reversed(frames):  # innermost frame first
             rel = _relative(f, self.project_dir)
             if rel in self.generated and rel not in hits:

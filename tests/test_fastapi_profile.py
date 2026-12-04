@@ -159,3 +159,34 @@ def test_typing_names_imported_from_the_wrong_module_are_moved():
     assert typing_imports_fixed(code) == "from typing import List, Optional\nfrom pydantic import BaseModel\n"
     ok = "from typing import Optional\nfrom pydantic import BaseModel\n"
     assert typing_imports_fixed(ok) == ok
+
+
+def test_pydantic_v1_imports_and_shadowed_crud_names_are_repaired():
+    """Both seen with real qwen2.5-coder:3b in one generated backend."""
+    from orchestrator.profiles.fastapi_crud.stack import repair_known_mistakes
+    assert repair_known_mistakes("from pydantic.v1 import BaseModel, Field\n") == \
+        "from pydantic import BaseModel, Field\n"
+    router = ("from app.crud.user import create_user, get_user\n\n"
+              "@router.get('/{user_id}')\n"
+              "async def get_user(user_id: int, db: Session = Depends(get_db)):\n"
+              "    return get_user(db, user_id)\n\n"
+              "def read_users():\n    return []\n")
+    fixed = repair_known_mistakes(router)
+    assert "async def get_user_endpoint(user_id" in fixed
+    assert "    return get_user(db, user_id)" in fixed
+    assert "def read_users():" in fixed
+
+
+def test_module_named_in_the_error_message_is_the_first_suspect(tmp_path):
+    """FastAPI raised while importing the router, but the message named the schema."""
+    from orchestrator.profiles.fastapi_crud.verifier import Verifier
+    v = Verifier.__new__(Verifier)
+    v.project_dir = tmp_path
+    v.contracts = type("C", (), {"files": {p: {} for p in (
+        "app/routers/user.py", "app/schemas/user.py", "app/main.py")}})()
+    text = (f'File "{tmp_path}/app/routers/user.py", line 9, in <module>\n'
+            "    from app.schemas.user import UserCreate\n"
+            "fastapi.exceptions.PydanticV1NotSupportedError: pydantic.v1 models are no longer "
+            "supported by FastAPI. Please update the response model "
+            "<class 'app.schemas.user.UserCreate'>.\n")
+    assert v._blame_from_traceback(text, [])[:2] == ["app/schemas/user.py", "app/routers/user.py"]

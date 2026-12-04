@@ -31,6 +31,9 @@ RULES = """Stack rules:
   `data.model_dump(exclude_unset=True)`. Never use `orm_mode`, `.dict()` or `from_orm`.
 - The id of every entity is `int`. Never use UUID, str or Long for ids.
 - `Optional`, `List` and other typing names come from `typing`, never from pydantic.
+  Import from `pydantic`, never from `pydantic.v1`.
+- Route functions get their own names (e.g. `read_user`), never the name of a CRUD
+  function they call.
 - Email fields are plain `str`. Never use `EmailStr` (email-validator is not installed).
 - Import project code only from the modules listed under DEPENDENCIES, exactly as shown.
 - Database sessions come from `from app.database import get_db` and the type is
@@ -92,8 +95,26 @@ def typing_imports_fixed(code: str) -> str:
     return out[:at] + "from typing import " + ", ".join(moved) + "\n" + out[at:]
 
 
+def no_pydantic_v1(code: str) -> str:
+    """`from pydantic.v1 import BaseModel`: FastAPI rejects v1 models (seen with qwen 3b)."""
+    return re.sub(r"^(\s*from )pydantic\.v1( import )", r"\1pydantic\2", code, flags=re.M)
+
+
+def no_shadowed_crud_names(code: str) -> str:
+    """A route named like the CRUD function it calls (`async def get_user(...)` calling
+    `get_user(db, user_id)`) replaces the import and calls itself. Rename the route."""
+    imported = set()
+    for m in re.finditer(r"^from app\.crud[\w.]* import (.+)$", code, re.M):
+        imported |= {n.strip().split(" as ")[-1] for n in m.group(1).strip("() ").split(",")}
+    for name in sorted(n for n in imported if n):
+        code = re.sub(rf"^(\s*(?:async\s+)?def ){name}(\s*\()", rf"\g<1>{name}_endpoint\2",
+                      code, flags=re.M)
+    return code
+
+
 def repair_known_mistakes(code: str) -> str:
-    return typing_imports_fixed(without_emailstr(code))
+    code = no_pydantic_v1(without_emailstr(code))
+    return no_shadowed_crud_names(typing_imports_fixed(code))
 
 
 # ---------------------------------------------------------------- fixed files
