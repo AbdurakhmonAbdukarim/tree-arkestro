@@ -39,9 +39,9 @@ def test_full_pipeline_clean(tmp_path):
     tree = Tree.load(ws.tree_path)
     leaves = tree.leaves()
     assert all(n.status == COMPLETED for n in leaves)
-    assert len(leaves) == 5  # crud + router x 2 entities + main
+    assert len(leaves) == 4  # crud + router x 2 entities; main.py is written from the entities
     # one fresh session per leaf: each leaf prompt was a separate call
-    assert sum(1 for tag, _ in backend.calls if tag.startswith("leaf.")) == 5
+    assert sum(1 for tag, _ in backend.calls if tag.startswith("leaf.")) == 4
     # the tree is nested, not flat
     assert max(n.depth for n in leaves) >= 2
     # contract normalisation: Long -> int, Lessons -> Lesson

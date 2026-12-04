@@ -234,6 +234,16 @@ def model_py(e: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def main_py(entities: list[dict]) -> str:
+    lines = ["from fastapi import FastAPI", "", "from app.database import Base, engine"]
+    lines += [f"from app.models import {e['snake']} as _{e['snake']}_model  # noqa: F401 (registers the table)"
+              for e in entities]
+    lines += [f"from app.routers.{e['snake']} import router as {e['snake']}_router" for e in entities]
+    lines += ["", "Base.metadata.create_all(bind=engine)", "", 'app = FastAPI(title="CRUD API")']
+    lines += [f"app.include_router({e['snake']}_router)" for e in entities]
+    return "\n".join(lines) + "\n"
+
+
 def schema_py(e: dict) -> str:
     N, fields = e["name"], e["fields"]
     dt = sorted({f["type"] for f in fields} & {"date", "datetime"})
@@ -401,6 +411,11 @@ def plan_files(entities: list[dict], extras: list[dict]) -> tuple[dict[str, dict
         for i in range(2, len(parts) + 1):
             fixed.setdefault("/".join(parts[:i]) + "/__init__.py", "")
 
+    if not any(planned[p]["layer"] == "extra" for p in planned):
+        # nothing beyond the entity routers: main.py follows from the entities alone
+        # (qwen2.5-coder:3b broke it in a real run and four fix rounds did not repair it)
+        fixed["app/main.py"] = main_py(entities)
+        return planned, fixed
     planned["app/main.py"] = {
         "purpose": "FastAPI application: creates `app`, creates tables, includes every router.",
         "requires": [
