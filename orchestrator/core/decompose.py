@@ -115,6 +115,7 @@ def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: S
             log(f"  decide {node.id}: dropped parts that repeat other steps: "
                 + " | ".join(p["title"] for p in parts if p not in kept))
         parts = kept or parts[:1]
+        parts = drop_repeated_parts(parts, node, log)
         parts = add_missing_writes(parts, tree, node, workspace, log)
 
         if len(parts) == 1 or force:
@@ -172,6 +173,22 @@ def similar(a: str, b: str, threshold: float = 0.75) -> bool:
     if not wa or not wb:
         return False
     return len(wa & wb) / min(len(wa), len(wb)) >= threshold
+
+
+def drop_repeated_parts(parts: list[dict], node: TaskNode, log=print) -> list[dict]:
+    """Parts of one reply that repeat an earlier part of the same reply. Seen with real
+    qwen2.5-coder:3b: "Project Plan | Goals | ... | Project Plan Document". Only a part of
+    the same kind whose title words all appear in the other title counts as a repeat:
+    "Write avg.py" / "Run avg.py" (different kinds) and "Create User Schema" / "Create
+    Lesson Schema" (different words) are both kept."""
+    kept = []
+    for p in parts:
+        if any(p["kind"] == k["kind"] and similar(p["title"], k["title"], threshold=1.0)
+               for k in kept):
+            log(f"  decide {node.id}: dropped a part that repeats another part: {p['title']}")
+            continue
+        kept.append(p)
+    return kept
 
 
 def other_steps(tree: TaskTree, node: TaskNode) -> list[TaskNode]:

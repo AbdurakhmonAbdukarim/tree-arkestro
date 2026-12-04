@@ -233,3 +233,27 @@ def test_plain_crud_api_goes_to_the_profile_without_asking(tmp_path):
     assert cli.cmd_plan(args_for(out, request=req), llm=llm) == 0
     t = TaskTree.load(Paths(out).tree)
     assert (t.root.action, t.root.profile) == ("profile", "fastapi_crud")
+
+
+def test_parts_repeating_another_part_of_the_same_reply_are_dropped(tmp_path):
+    """Seen with real qwen2.5-coder:3b: 'Project Plan | Goals | Main Features | 4-Week
+    Timeline | Summary | Project Plan Document' - the last one repeats the first."""
+    def model(tag, system, user):
+        assert tag == "decide.root"
+        return json.dumps({"parts": [
+            {"kind": "write_file", "title": "Project Plan", "goal": "plan", "path": "project_plan.md"},
+            {"kind": "write_file", "title": "Create User Schema", "goal": "x", "path": "user.py"},
+            {"kind": "write_file", "title": "Create Lesson Schema", "goal": "x", "path": "lesson.py"},
+            {"kind": "write_file", "title": "Write average_grade.py", "goal": "x", "path": "average_grade.py"},
+            {"kind": "run_command", "title": "Run average_grade.py", "goal": "x",
+             "command": "python average_grade.py"},
+            {"kind": "write_file", "title": "Project Plan Document", "goal": "plan again",
+             "path": "project_plan_document.md"}]})
+
+    out = tmp_path / "run"
+    llm = LoggingBackend(ScriptedBackend(model), Paths(out).logs, 8192)
+    assert cli.cmd_plan(args_for(out), llm=llm) == 0
+    t = TaskTree.load(Paths(out).tree)
+    assert [t.nodes[c].title for c in t.root.children] == [
+        "Project Plan", "Create User Schema", "Create Lesson Schema",
+        "Write average_grade.py", "Run average_grade.py"]
