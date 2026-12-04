@@ -15,8 +15,8 @@ from pathlib import Path
 
 from . import prompts
 from .contracts import Contracts, defined_names, extract_api, module_name, required_names
-from .llm import LLMBackend, estimate_tokens
-from .stacks import fastapi_stack as stack
+from ...llm import LLMBackend, estimate_tokens
+from . import stack
 from .tree import COMPLETED, FAILED, IN_PROGRESS, Node, Tree
 
 CODE_BLOCK = re.compile(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", re.S)

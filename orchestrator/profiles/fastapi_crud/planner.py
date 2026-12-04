@@ -12,8 +12,8 @@ from dataclasses import dataclass
 
 from . import prompts
 from .contracts import Contracts, normalize_entities, snake
-from .llm import LLMBackend, parse_json_reply
-from .stacks import fastapi_stack as stack
+from ...llm import LLMBackend, parse_json_reply
+from . import stack
 from .tree import LEAF, Node, Tree
 
 

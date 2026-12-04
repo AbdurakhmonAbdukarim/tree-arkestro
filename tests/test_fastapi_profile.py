@@ -4,14 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator import cli
-from orchestrator.contracts import Contracts, extract_api, normalize_entities, required_names
-from orchestrator.executor import check_code
+from orchestrator.profiles.fastapi_crud import cli
+from orchestrator.profiles.fastapi_crud.contracts import Contracts, extract_api, normalize_entities, required_names
+from orchestrator.profiles.fastapi_crud.executor import check_code
 from orchestrator.llm import LoggingBackend, ScriptedBackend, parse_json_reply
-from orchestrator.planner import PlanConfig, validate_split
-from orchestrator.tree import COMPLETED, Tree
+from orchestrator.profiles.fastapi_crud.planner import PlanConfig, validate_split
+from orchestrator.profiles.fastapi_crud.tree import COMPLETED, Tree
 
-from fake_model import FakeQwen
+from fake_crud_model import FakeQwen
 
 
 def args_for(out: Path, **kw):

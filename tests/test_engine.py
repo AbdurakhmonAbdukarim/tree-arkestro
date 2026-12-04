@@ -1,0 +1,121 @@
+import json
+import sys
+from pathlib import Path
+
+from orchestrator import cli
+from orchestrator.core.engine import Paths
+from orchestrator.core.actions import warnings_for
+from orchestrator.core.task_tree import COMPLETED, SKIPPED, TaskTree
+from orchestrator.llm import LoggingBackend, ScriptedBackend
+
+from fake_generic_model import FakeGeneric
+
+
+class Approver:
+    def __init__(self, answers=None):
+        self.answers = list(answers or [])
+        self.seen = []
+
+    def __call__(self, title, where, command, cwd, warnings):
+        self.seen.append(command)
+        a = self.answers.pop(0) if self.answers else "run"
+        return a, command
+
+
+def args_for(out: Path, request="Make a greeter program", **kw):
+    ns = cli.build_parser().parse_args(["run", request, "-o", str(out), "--yes"])
+    ns.python = sys.executable
+    for k, v in kw.items():
+        setattr(ns, k, v)
+    return ns
+
+
+def make(out: Path, fake):
+    backend = ScriptedBackend(fake)
+    return backend, LoggingBackend(backend, Paths(out).logs, 8192)
+
+
+def test_greeter_step_by_step_with_fixes(tmp_path):
+    out = tmp_path / "run"
+    backend, llm = make(out, FakeGeneric())
+    approver = Approver()
+    assert cli.cmd_run(args_for(out), llm=llm, approver=approver) == 0
+
+    tree = TaskTree.load(Paths(out).tree)
+    ws = Paths(out).workspace
+    tags = [t for t, _ in backend.calls]
+
+    # nested tree: root > code > (greet module, main script)
+    assert tree.nodes["code"].children == ["code.greet_module", "code.main_script"]
+    assert tree.nodes["code.main_script"].path == "hello.py"       # "./hello.py" normalised
+    # syntax error was rejected and retried with the error in a fresh prompt
+    writes = [u for t, u in backend.calls if t == "write.code.greet_module"]
+    assert len(writes) == 2 and "SyntaxError" in writes[1]
+    assert (ws / "greet.py").read_text() .startswith("def greet(name: str) -> str:")
+    # later steps saw exact names from earlier ones (memory slice)
+    main_prompt = next(u for t, u in backend.calls if t == "write.code.main_script")
+    assert "greet.py defines: def greet(name: str) -> str" in main_prompt
+    # the run failed (wrong import) -> fix + retry, retry approved and passed
+    run_it = tree.nodes["run_it"]
+    assert run_it.role == "fix_group" and len(run_it.children) == 2
+    fix_goal = tree.nodes[run_it.children[0]].goal
+    assert "cannot import name 'greeting'" in fix_goal
+    assert (ws / "hello.py").read_text() == "from greet import greet\n\nprint(greet(\"World\"))\n"
+    retry = tree.nodes[run_it.children[1]]
+    assert retry.status == COMPLETED and "Hello, World!" in retry.summary
+    assert len(approver.seen) == 2                                 # every command was asked
+    # root check found missing work, a step was added and done
+    assert tree.nodes["add_a_test"].role == "added"
+    assert (ws / "test_greet.py").exists()
+    assert tree.root.status == COMPLETED
+    assert tags.count("integrate.root") == 2
+    report = Paths(out).report.read_text(encoding="utf-8")
+    assert "Run `python hello.py`" in report
+    # every call was a fresh session: logs exist, one per call
+    assert len(list(Paths(out).logs.glob("*.json"))) == len(backend.calls)
+
+
+def test_skip_and_quit_then_resume(tmp_path):
+    out = tmp_path / "run"
+    _, llm = make(out, FakeGeneric(root_integrate_missing=False))
+    a = args_for(out)
+    assert cli.cmd_plan(a, llm=llm) == 0
+    # user quits at the first command: nothing runs, state is saved
+    assert cli.cmd_build(a, llm=llm, approver=Approver(["quit"])) == 130
+    t = TaskTree.load(Paths(out).tree)
+    assert t.nodes["code.greet_module"].status == COMPLETED
+    assert t.nodes["run_it"].status == "pending"
+    # resume: user skips the command; the run finishes without running it
+    backend2, llm2 = make(out, FakeGeneric(root_integrate_missing=False))
+    assert cli.cmd_build(a, llm=llm2, approver=Approver(["skip"])) == 0
+    t = TaskTree.load(Paths(out).tree)
+    assert t.nodes["run_it"].status == SKIPPED
+    assert not any(tag.startswith("write.code") for tag, _ in backend2.calls)  # not redone
+
+
+def test_dynamic_depth_is_bounded(tmp_path):
+    out = tmp_path / "run"
+    _, llm = make(out, FakeGeneric("always_split"))
+    a = args_for(out, max_depth=3)
+    assert cli.cmd_run(a, llm=llm, approver=Approver()) == 0
+    t = TaskTree.load(Paths(out).tree)
+    assert max(n.depth for n in t.walk()) == 3
+    assert len([n for n in t.walk() if n.kind == "leaf"]) == 8      # 2 x 2 x 2
+
+
+def test_profile_handles_crud_node(tmp_path):
+    out = tmp_path / "run"
+    _, llm = make(out, FakeGeneric("crud"))
+    assert cli.cmd_run(args_for(out, request="CRUD API for users and lessons"),
+                       llm=llm, approver=Approver()) == 0
+    t = TaskTree.load(Paths(out).tree)
+    assert t.root.action == "profile" and t.root.status == COMPLETED
+    assert "tests pass" in t.root.summary
+    assert (Paths(out).workspace / "backend" / "app" / "main.py").exists()
+
+
+def test_dangerous_command_warnings():
+    assert "deletes files recursively" in warnings_for("rm -rf build")
+    assert "deletes files recursively" in warnings_for("Remove-Item dist -Recurse -Force")
+    assert "changes git history or a remote" in warnings_for("git push origin main")
+    assert warnings_for("npm install") == []

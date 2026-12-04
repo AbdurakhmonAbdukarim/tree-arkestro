@@ -1,123 +1,144 @@
 # tree-orchestrator
 
-Kichik lokal model (`qwen2.5-coder:3b` / `7b`, 4 GB VRAM, Ollama) bilan ko'p faylli loyiha
-qurish uchun orkestrator. Katta model butun loyihani bitta kontekstda yoza oladi, kichik
-model esa adashadi. Shuning uchun bu yerda vazifa **daraxtga** bo'linadi va har bir barg
-(leaf) — **bitta fayl** — **yangi, toza sessiyada** yoziladi.
-
-MVP steki: **Python + FastAPI + SQLAlchemy 2 + Pydantic v2 (SQLite)**.
+Kichik lokal model (`qwen2.5-coder:3b` / `7b`, 4 GB VRAM, Ollama) foydalanuvchi so'ragan
+**istalgan ishni** — kod, hujjat, tahlil, buyruqlar — daraxtga bo'lib, **qadamma-qadam**
+bajarishi uchun orkestrator. Katta model hammasini bitta uzun kontekstda ushlay oladi;
+kichik model esa adashadi. Shuning uchun har qadam **yangi, toza sessiyada** (4–8K)
+bajariladi va unga faqat kerakli xotira bo'lagi beriladi.
 
 ## Qanday ishlaydi
 
 ```
-so'rov ("User va Lesson uchun CRUD")
-   │
-   ▼  1. analyze   (1 ta LLM chaqiruv, JSON schema bilan)
-contracts.json  ← entity, maydon tiplari, id tipi, fayllar, har fayl nimani e'lon qilishi shart
-   │
-   ▼  2. split     (har tugun uchun alohida sessiya, dinamik chuqurlik)
-tree.json       root → guruhlar → … → leaf (1 fayl)
-   │
-   ▼  3. execute   (har leaf = 1 yangi sessiya, faqat o'ziga kerakli kontrakt bo'lagi)
-project/app/…   har fayldan keyin uning haqiqiy API'si (ast) contracts.json ga yoziladi
-   │
-   ▼  4. verify + fix
-sintaksis → import → CRUD smoke test (pytest) → xato faylga bitta fix-sessiya → qayta tekshiruv
+so'rov
+  │
+  ▼  PASTGA: dinamik bo'linish (har tugun = 1 yangi sessiya)
+root ─┬─ A ─┬─ A1  <write_file src/x.py>
+      │     └─ A2  <run_command>
+      ├─ B         <answer>
+      └─ C ─┬─ C1 ─┬─ ...      (katta qism chuqurroq, kichigi sayozroq)
+  │
+  ▼  IJRO: chapdan o'ngga, chuqurlikka qarab, bitta-bittadan
+  │        har qadam natijasi: qisqa xulosa + aniq faktlar (nomlar, yo'llar, tiplar)
+  │
+  ▼  YUQORIGA: guruh tugagach — "done_when" bajarildimi? xulosaga siqish,
+               yetishmagan ish bo'lsa yangi qadam qo'shish
 ```
 
-### Daraxt dinamik
-Tugunda bitta fayl qolsa — u leaf. Ko'p fayl bo'lsa model uni 2–6 guruhga bo'ladi va har
-guruh o'z navbatida yana bo'linadi. Katta loyiha chuqurroq, kichigi sayozroq bo'ladi.
-Model javobi tekshiriladi (har fayl roppa-rosa bir guruhda, noma'lum yo'llar tashlanadi,
-unutilganlari "remaining" ga qo'shiladi). Javob yaroqsiz bo'lsa yoki `--max-depth` ga
-yetilsa — deterministik bo'linish ishlatiladi, shuning uchun reja har doim tugaydi.
+**Tugun** = `goal` (nima qilish), `done_when` (qachon tugagan hisoblanadi), holat, natija.
 
-### Long / Integer muammosi qanday yopilgan
-* Tiplar abstrakt lug'atga keltiriladi: `Long`, `Integer`, `bigint` → `int`; `String`, `text` → `str`.
-* `id` ni model tanlamaydi: butun loyiha uchun bitta `int`.
-* Har leaf o'zi bog'liq fayllarning **reja emas, haqiqiy** imzolarini ko'radi
-  (`ast` bilan koddan o'qib olinadi).
-* Fayl qabul qilinishidan oldin statik tekshiruv: sintaksis, majburiy nomlar bormi,
-  importlar faqat ruxsat etilgan modullardanmi, import qilingan nom haqiqatan bormi
-  (`UserModel does not exist in app.models.user (it defines: User)`). Xato bo'lsa — xato
-  matni bilan yangi sessiya.
-* Oxirida haqiqiy import va pytest; xato traceback bo'yicha aybdor faylga yo'naltiriladi.
+**Bitta qadam (leaf)** — quyidagilardan biri:
+| amal | nima qiladi |
+|---|---|
+| `write_file` | bitta faylni to'liq yozadi (har qanday til). `.py`/`.json` tekshiriladi, xato bo'lsa xato matni bilan qayta yoziladi |
+| `run_command` | bitta buyruq. **Har doim sizdan tasdiq so'raladi**: `[y]es / [n]o, skip / [e]dit / [q]uit`. Xavfli buyruqlarda ogohlantirish |
+| `answer` | matn: tushuntirish, tahlil, reja, hujjat bo'limi → `workflow/answers/` |
+| `profile` | butun tugunni tayyor ixtisoslashgan pipeline'ga beradi (hozir `fastapi_crud`) |
 
-### LLM'ga nima qoldirilgan, nima qoldirilmagan
-Kichik model zaif bo'lgan joylar deterministik: fayl joylashuvi, fayllararo bog'liqlik,
-har fayldagi majburiy nomlar, `database.py`, `__init__.py`, test fayli. Modelga qoladi:
-so'rovdan entity/maydonlarni ajratish, daraxtni guruhlash va **har bir faylning kodi**.
+**Dinamik bo'linish.** Har tugun uchun model hal qiladi: bitta qadammi yoki 2–6 bolaga
+bo'lishmi. Kafolatlar: javob tekshiriladi va kerak bo'lsa qayta so'raladi; bitta bolaga
+"bo'lish" qabul qilinmaydi; `--max-depth` ga yetgan tugun majburan bitta qadam bo'ladi;
+model baribir javob berolmasa, tugun `answer` qadamiga aylanadi. Reja har doim tugaydi.
+
+**Xotira (Long/Integer muammosining umumiy yechimi).** Har qadam o'zidan keyin xulosa va
+aniq faktlar qoldiradi (`.py` fayllarda nomlar va imzolar koddan `ast` bilan o'qiladi —
+model aytganiga emas, haqiqatga tayaniladi). Yangi sessiya ko'radi: asosiy maqsad, daraxtdagi
+joyi, **o'zidan oldingi** qadamlar natijasi (avval eng yaqinlari, token byudjetigacha) va
+workspace'dagi fayllar ro'yxati. Guruh tugagach, uning ichki tafsilotlari bitta xulosaga
+siqiladi, lekin aniq faktlar saqlanib qoladi.
+
+**Xato bo'lsa.** Buyruq yiqilsa (exit ≠ 0) u ikki qadamga aylanadi: `fix` (xato matni bilan,
+odatiy vazifa kabi rejalashtiriladi) va `retry` (o'sha buyruq, yana tasdiq bilan). Ko'pi bilan
+2 marta. Boshqa tuzatib bo'lmas xatoda jarayon to'xtaydi: keyingi qadamlar unga tayanishi mumkin.
+
+**To'xtash va davom ettirish.** Holat har o'zgarishdan keyin `tree.json` ga yoziladi.
+`q` bosilsa, Ctrl+C yoki quvvat o'chsa — `build` aynan shu qadamdan davom etadi, bajarilganlar
+qayta qilinmaydi.
 
 ## O'rnatish (4 GB kartali noutbukda)
 
-1. Ollama: https://ollama.com/download , keyin:
-   ```powershell
-   ollama pull qwen2.5-coder:3b
-   ```
-2. Python 3.10+ kerak. Repo va muhit:
-   ```powershell
-   git clone <repo-url> tree-orchestrator
-   ```
-   ```powershell
-   cd tree-orchestrator; python -m venv .venv; .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   ```
-3. Tekshirish:
-   ```powershell
-   .\.venv\Scripts\python.exe -m orchestrator doctor
-   ```
-
-Orkestratorning o'zi faqat standart kutubxona bilan ishlaydi; `requirements.txt` dagi
-paketlar generatsiya qilingan loyihani tekshirish (import + pytest) uchun.
+Python 3.10+ va Ollama kerak (https://ollama.com/download).
+```powershell
+ollama pull qwen2.5-coder:3b
+```
+```powershell
+git clone <repo-url> tree-orchestrator; cd tree-orchestrator; python -m venv .venv; .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator doctor
+```
+Orkestrator faqat standart kutubxona bilan ishlaydi. `requirements.txt` — testlar va
+`fastapi_crud` profili yaratgan loyihani tekshirish uchun.
 
 ## Ishlatish
 
-Avval reja (daraxt va kontraktni ko'rib chiqish uchun):
+Reja → ko'rib chiqish → ijro:
 ```powershell
-.\.venv\Scripts\python.exe -m orchestrator plan "School API: User (email unique, full_name, age optional) and Lesson (title, duration_minutes, published)" -o runs/school
+.\.venv\Scripts\python.exe -m orchestrator run "Python'da CSV fayldan o'rtacha baho hisoblaydigan CLI yoz, README qo'sh va sinab ko'r" -o runs/grades
 ```
-`runs/school/workflow/contracts.json` va `tree.json` ni ko'rib, kerak bo'lsa qo'lda tuzating. Keyin:
+`run` avval daraxtni ko'rsatadi va `Start executing this plan? [y/N]` deb so'raydi.
+Alohida ham mumkin:
 ```powershell
-.\.venv\Scripts\python.exe -m orchestrator build -o runs/school
+.\.venv\Scripts\python.exe -m orchestrator plan "<so'rov>" -o runs/x --goals
 ```
-Yoki bir yo'la: `run "<so'rov>" -o runs/x`. Holat: `status -o runs/x`.
+`runs/x/workflow/tree.json` ni xohlasangiz qo'lda tahrirlang, keyin:
+```powershell
+.\.venv\Scripts\python.exe -m orchestrator build -o runs/x
+```
+Holat: `status -o runs/x --goals`. Opsiyalar: `--model qwen2.5-coder:7b`, `--num-ctx 4096`,
+`--max-output 2048`, `--max-depth 5`.
 
-Jarayon to'xtasa (Ctrl+C, quvvat) — `build` qolgan joyidan davom etadi: bajarilgan
-leaf'lar qayta yozilmaydi.
-
-Foydali opsiyalar: `--model qwen2.5-coder:7b`, `--num-ctx 4096`, `--max-output 2048`,
-`--max-depth 5`, `--fix-rounds 8`, `--python <generatsiya qilingan loyihani tekshiradigan python>`.
-
-Har bir LLM chaqiruvi (prompt, javob, token soni, vaqt) `runs/<x>/workflow/logs/` ga yoziladi —
-model qayerda adashganini shu yerdan ko'rasiz.
+FastAPI profilini to'g'ridan ishlatish: `python -m orchestrator crud run "<entity tavsifi>" -o runs/api`.
 
 ## Natija
 
 ```
-runs/school/
-  workflow/tree.json        daraxt va har tugun holati
-  workflow/contracts.json   kontraktlar (reja + haqiqiy API)
-  workflow/logs/            har sessiya logi
-  project/                  tayyor FastAPI loyiha
-    app/models|schemas|crud|routers/<entity>.py, app/main.py, app/database.py
-    tests/test_crud_smoke.py
+runs/x/
+  workspace/              qadamlar yozgan fayllar; buyruqlar shu yerda ishlaydi
+  workflow/tree.json      daraxt, har tugun holati, xulosa va faktlari
+  workflow/report.md      yakuniy hisobot: natija, daraxt, har qadam, barcha answer'lar
+  workflow/answers/       answer qadamlari matni
+  workflow/logs/          HAR BIR model chaqiruvi: prompt, javob, token, vaqt
+  workflow/profiles/      profillarning ichki holati
 ```
-Ishga tushirish: `cd runs/school/project; python -m uvicorn app.main:app --reload`.
+Model qayerda adashganini `logs/` dan ko'rasiz.
+
+## Kod tuzilishi
+
+```
+orchestrator/
+  llm.py                 Ollama (har chaqiruv toza sessiya), log, JSON ajratish
+  cli.py                 plan / build / run / status / doctor / crud
+  core/
+    task_tree.py         daraxt, holatlar, qadamma-qadam navbat
+    memory.py            sessiyaga beriladigan xotira bo'lagi
+    decompose.py         "bitta qadammi yoki bo'lishmi" + tekshiruv
+    actions.py           write_file / run_command (tasdiq) / answer / profile
+    engine.py            ijro sikli, yuqoriga yig'ish, fix+retry, hisobot
+    prompts.py           promptlar
+  profiles/
+    fastapi_crud/        qat'iy FastAPI CRUD pipeline (kontraktlar, smoke test, fix-loop)
+```
+Yangi profil qo'shish: `profiles/<nom>/` da `DESCRIPTION` va `run(...)` yozib,
+`profiles/__init__.py` dagi `PROFILES` ga qo'shish. Planner uni avtomatik taklif qiladi.
 
 ## Testlar
 
-GPU'siz, "soxta Qwen" bilan butun zanjir sinaladi — shu jumladan kichik modelga xos
-xatolar (noto'g'ri import nomi → statik tekshiruv → qayta urinish; DELETE da 404 yo'q →
-smoke test → fix-sessiya):
+GPU'siz, "soxta Qwen" bilan, kichik modelga xos xatolar bilan:
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
 ```
+Sinalganlar: ichma-ich bo'linish; sintaksis xatosi → qayta yozish; oldingi qadamdagi aniq
+nom keyingi promptga tushishi; noto'g'ri import → buyruq yiqiladi → fix + retry; ota tugun
+yetishmagan ishni topib yangi qadam qo'shishi; foydalanuvchi buyruqni o'tkazib yuborishi va
+to'xtatib keyin davom ettirishi; chuqurlik chegarasi; tugunni `fastapi_crud` profiliga berish.
 
-## Hozircha yo'q (keyingi qadamlar)
-* Haqiqiy Qwen bilan sinov hali o'tkazilmagan — birinchi navbatdagi ish.
-* Entity'lar orasida foreign key / relationship (hozir `user_id: int` oddiy ustun).
-* Auth/JWT kabi qo'shimcha modullar rejalashtiriladi (`extras`), lekin faqat import bilan
-  tekshiriladi, smoke test ularni qamramaydi; CRUD yo'llari himoyalanmagan.
-* Bitta juda katta faylni bir nechta leaf'ga bo'lish (hozir eng kichik birlik — fayl).
-* Boshqa steklar (Spring Boot, microservice + docker compose) — `orchestrator/stacks/` ga
-  yangi profil sifatida.
-* Hermes Agent ulanmagan: u kamida 64K kontekst talab qiladi, bu dizayn esa 4–8K sessiyalarga qurilgan.
+## Cheklovlar va keyingi qadamlar
+* **Haqiqiy Qwen bilan hali sinalmagan.** Birinchi ish: 4 GB kartada bir nechta turli
+  so'rovni yurgizib, `logs/` bo'yicha promptlarni sozlash.
+* Eng og'ir qaror — "bu bitta qadammi?". 3B model bunda adashishi mumkin; 7B yaxshiroq.
+  Keyin faqat rejalashtirishni kuchliroq modelga berish opsiyasi qo'shilishi mumkin.
+* Juda katta faylni bir necha qadamga bo'lib yozish yo'q (eng kichik birlik — bitta fayl).
+* `write_file` faqat `.py` va `.json` ni tekshiradi; boshqa tillar uchun tekshiruv
+  `run_command` qadamlari (build, test) orqali bo'ladi.
+* Qadamlar ketma-ket bajariladi, parallel emas.
+* Hermes Agent ulanmagan: u kamida 64K kontekst talab qiladi.
