@@ -144,6 +144,36 @@ def test_children_repeating_other_steps_are_dropped(tmp_path):
     assert t.nodes["write_python_script_to_read_grades_csv"[:32]].path == "avg.py"
 
 
+def test_concrete_parts_become_steps_without_more_planning(tmp_path):
+    """Concrete parts are steps at once; only 'subtask' parts get another planning call."""
+    calls = []
+
+    def parts_model(tag, system, user):
+        calls.append(tag)
+        if tag == "decide.root":
+            return json.dumps({"parts": [
+                {"kind": "write_file", "title": "Create grades.csv", "goal": "Sample data", "path": "grades.csv"},
+                {"kind": "write_file", "title": "Write average.py", "goal": "Read grades.csv", "path": "average.py"},
+                {"kind": "run_command", "title": "Run it", "goal": "Run average.py", "command": "python average.py"},
+                {"kind": "subtask", "title": "Docs", "goal": "README and usage notes"}]})
+        if tag == "decide.docs":
+            assert "OTHER PARTS ALREADY DO THIS" in user and "Create grades.csv" in user
+            return json.dumps({"parts": [
+                {"kind": "write_file", "title": "README", "goal": "Usage", "path": "README.md"},
+                {"kind": "answer", "title": "Usage notes", "goal": "Explain options"}]})
+        raise AssertionError(tag)
+
+    out = tmp_path / "run"
+    llm = LoggingBackend(ScriptedBackend(parts_model), Paths(out).logs, 8192)
+    assert cli.cmd_plan(args_for(out), llm=llm) == 0
+    assert calls == ["decide.root", "decide.docs"]   # concrete parts were not re-planned
+    t = TaskTree.load(Paths(out).tree)
+    assert [t.nodes[c].action for c in t.root.children] == [
+        "write_file", "write_file", "run_command", ""]
+    assert [t.nodes[c].action for c in t.nodes["docs"].children] == ["write_file", "answer"]
+    assert t.nodes["docs"].children and t.nodes[t.nodes["docs"].children[0]].path == "README.md"
+
+
 def test_dangerous_command_warnings():
     assert "deletes files recursively" in warnings_for("rm -rf build")
     assert "deletes files recursively" in warnings_for("Remove-Item dist -Recurse -Force")
