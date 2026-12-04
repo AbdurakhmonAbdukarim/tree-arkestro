@@ -39,9 +39,9 @@ def test_full_pipeline_clean(tmp_path):
     tree = Tree.load(ws.tree_path)
     leaves = tree.leaves()
     assert all(n.status == COMPLETED for n in leaves)
-    assert len(leaves) == 9  # 4 files x 2 entities + main
+    assert len(leaves) == 5  # crud + router x 2 entities + main
     # one fresh session per leaf: each leaf prompt was a separate call
-    assert sum(1 for tag, _ in backend.calls if tag.startswith("leaf.")) == 9
+    assert sum(1 for tag, _ in backend.calls if tag.startswith("leaf.")) == 5
     # the tree is nested, not flat
     assert max(n.depth for n in leaves) >= 2
     # contract normalisation: Long -> int, Lessons -> Lesson
@@ -51,6 +51,10 @@ def test_full_pipeline_clean(tmp_path):
     assert c.entity("Lesson") is not None
     # actual API was recorded after each leaf
     assert any(a.startswith("def create_user(") for a in c.files["app/crud/user.py"]["api"])
+    # models and schemas are written from the contract, and their API is known to later leaves
+    for p in ("app/models/user.py", "app/schemas/user.py"):
+        assert c.files[p].get("fixed")
+    assert any(a.startswith("class UserCreate") for a in c.files["app/schemas/user.py"]["api"])
 
 
 def test_pipeline_recovers_from_small_model_mistakes(tmp_path):

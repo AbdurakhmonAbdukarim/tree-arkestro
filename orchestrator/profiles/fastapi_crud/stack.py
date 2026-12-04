@@ -175,6 +175,40 @@ def client():
 REQUIREMENTS = "fastapi\nuvicorn\nsqlalchemy>=2.0\npydantic>=2.0\npytest\nhttpx\n"
 
 
+# Models and schemas are pure declarations of the contract: written from it, not by the
+# model. qwen2.5-coder:3b got them wrong in a new way on every real run (EmailStr,
+# `from pydantic import Optional`, `pydantic.v1`, a second engine and Base in a model).
+
+def model_py(e: dict) -> str:
+    types = sorted({"Integer"} | {SQLA_TYPE[f["type"]] for f in e["fields"]})
+    lines = [f"from sqlalchemy import Column, {', '.join(types)}", "",
+             "from app.database import Base", "", "",
+             f"class {e['name']}(Base):", f'    __tablename__ = "{e["plural"]}"', "",
+             "    id = Column(Integer, primary_key=True, index=True)"]
+    for f in e["fields"]:
+        flags = [f"nullable={not f['required']}"] + (["unique=True", "index=True"] if f["unique"] else [])
+        lines.append(f"    {f['name']} = Column({SQLA_TYPE[f['type']]}, {', '.join(flags)})")
+    return "\n".join(lines) + "\n"
+
+
+def schema_py(e: dict) -> str:
+    N, fields = e["name"], e["fields"]
+    dt = sorted({f["type"] for f in fields} & {"date", "datetime"})
+    head = ([f"from datetime import {', '.join(dt)}"] if dt else []) + \
+        ["from typing import Optional", "", "from pydantic import BaseModel, ConfigDict", "", ""]
+
+    def field(f, optional):
+        t = PY_TYPE[f["type"]]
+        return f"    {f['name']}: Optional[{t}] = None" if optional else f"    {f['name']}: {t}"
+
+    create = [f"class {N}Create(BaseModel):"] + \
+        [field(f, not f["required"]) for f in fields] + ["", ""]
+    update = [f"class {N}Update(BaseModel):"] + [field(f, True) for f in fields] + ["", ""]
+    read = [f"class {N}Read(BaseModel):", "    model_config = ConfigDict(from_attributes=True)",
+            "", "    id: int"] + [field(f, not f["required"]) for f in fields]
+    return "\n".join(head + create + update + read) + "\n"
+
+
 def _sample(field: dict, n: int):
     t, name = field["type"], field["name"]
     if t == "int":
@@ -294,8 +328,6 @@ def entity_files(e: dict) -> dict[str, dict]:
 def plan_files(entities: list[dict], extras: list[dict]) -> tuple[dict[str, dict], dict[str, str]]:
     """Return (planned files the LLM will write, fixed files written verbatim)."""
     planned: dict[str, dict] = {}
-    for e in entities:
-        planned.update(entity_files(e))
     routers = [f"app/routers/{e['snake']}.py" for e in entities]
 
     fixed: dict[str, str] = {
@@ -305,6 +337,10 @@ def plan_files(entities: list[dict], extras: list[dict]) -> tuple[dict[str, dict
         "tests/conftest.py": CONFTEST_PY, "tests/test_crud_smoke.py": smoke_test(entities),
         "requirements.txt": REQUIREMENTS,
     }
+    for e in entities:
+        model, schema = f"app/models/{e['snake']}.py", f"app/schemas/{e['snake']}.py"
+        fixed[model], fixed[schema] = model_py(e), schema_py(e)
+        planned.update({p: f for p, f in entity_files(e).items() if p not in (model, schema)})
 
     for x in extras:
         path = x["path"]
