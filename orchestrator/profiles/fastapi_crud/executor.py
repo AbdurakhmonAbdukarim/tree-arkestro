@@ -120,6 +120,46 @@ def check_code(code: str, path: str, contracts: Contracts, uses: list[str]) -> l
                                             f"(it defines: {', '.join(sorted(exported))})")
             elif root not in stack.ALLOWED_IMPORT_ROOTS and root not in STDLIB:
                 problems.append(f"imports unknown library `{root}`")
+    problems += _bad_keywords(tree, allowed_modules, contracts)
+    return problems
+
+
+def _signature(api_line: str) -> tuple[set[str], bool] | None:
+    """('def get_user(db: Session, user_id: int) -> User | None') -> ({'db', 'user_id'}, False)."""
+    if not api_line.lstrip().startswith(("def ", "async def ")):
+        return None
+    try:
+        fn = ast.parse(api_line.strip().rstrip(":") + ":\n    pass").body[0]
+    except SyntaxError:
+        return None
+    a = fn.args
+    names = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
+    return names, a.kwarg is not None
+
+
+def _bad_keywords(tree: ast.AST, allowed_modules: dict, contracts: Contracts) -> list[str]:
+    """Calls to project functions with a keyword they do not take. Seen with qwen 3b:
+    `get_user(db, email=user.email)` where get_user takes (db, user_id); the fix loop then
+    bounced between the router and the CRUD file without finding it."""
+    sigs: dict[str, tuple[str, set[str], bool]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "") in allowed_modules:
+            api = contracts.files.get(allowed_modules[node.module], {}).get("api") or []
+            for alias in node.names:
+                line = next((x for x in api if _api_name(x) == alias.name), None)
+                sig = _signature(line) if line else None
+                if sig:
+                    sigs[alias.asname or alias.name] = (line.strip(), *sig)
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id in sigs:
+            line, params, any_kw = sigs[node.func.id]
+            for kw in node.keywords:
+                if kw.arg and kw.arg not in params and not any_kw:
+                    msg = f"`{node.func.id}(..., {kw.arg}=...)`: it has no parameter `{kw.arg}`; it is `{line}`"
+                    if msg not in problems:
+                        problems.append(msg)
     return problems
 
 

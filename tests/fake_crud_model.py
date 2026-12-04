@@ -206,6 +206,9 @@ class FakeQwen:
             code = schema_py(ents[0][0], ents[0][2])
         elif layer == "crud":
             code = crud_py(ents[0][0], ents[0][1], broken=first)
+            for fn, field in dict(re.findall(r"def (get_\w+?_by_(\w+))\(", user)).items():
+                code += (f"\n\ndef {fn}(db: Session, {field}: str) -> {ents[0][0]} | None:\n"
+                         f"    return db.query({ents[0][0]}).filter_by({field}={field}).first()\n")
         elif layer == "routers":
             code = router_py(ents[0][0], ents[0][1], broken=first and "user" in path)
         else:

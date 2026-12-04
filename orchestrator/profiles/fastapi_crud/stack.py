@@ -307,7 +307,8 @@ def entity_files(e: dict) -> dict[str, dict]:
                 f"def list_{p}(db: Session, skip: int = 0, limit: int = 100) -> list[{N}]",
                 f"def update_{s}(db: Session, {s}_id: int, data: {N}Update) -> {N} | None   # only fields that were sent",
                 f"def delete_{s}(db: Session, {s}_id: int) -> bool   # False if not found",
-            ],
+            ] + [f"def get_{s}_by_{f['name']}(db: Session, {f['name']}: {PY_TYPE[f['type']]}) -> {N} | None"
+                 for f in e["fields"] if f["unique"]],
             "uses": [model, schema], "entities": [N], "layer": "crud",
         },
         router: {
@@ -319,7 +320,8 @@ def entity_files(e: dict) -> dict[str, dict]:
                 f'GET "/{{{s}_id}}" response_model={N}Read, 404 if missing',
                 f'PUT "/{{{s}_id}}" body {N}Update, response_model={N}Read, 404 if missing',
                 f'DELETE "/{{{s}_id}}" status_code=204, 404 if missing',
-            ],
+            ] + [f'POST "/": 400 if {f["name"]} is taken - check with get_{s}_by_{f["name"]}(db, data.{f["name"]})'
+                 for f in e["fields"] if f["unique"]],
             "uses": [crud, schema, "app/database.py"], "entities": [N], "layer": "router",
         },
     }
@@ -336,6 +338,9 @@ def plan_files(entities: list[dict], extras: list[dict]) -> tuple[dict[str, dict
         "app/database.py": DATABASE_PY, "tests/__init__.py": "",
         "tests/conftest.py": CONFTEST_PY, "tests/test_crud_smoke.py": smoke_test(entities),
         "requirements.txt": REQUIREMENTS,
+        # its own rootdir: otherwise pytest uses a pytest.ini found in a parent folder
+        # (the orchestrator repo's own, when runs/ is inside it)
+        "pytest.ini": "[pytest]\ntestpaths = tests\n",
     }
     for e in entities:
         model, schema = f"app/models/{e['snake']}.py", f"app/schemas/{e['snake']}.py"

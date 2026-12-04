@@ -51,6 +51,8 @@ def test_full_pipeline_clean(tmp_path):
     assert c.entity("Lesson") is not None
     # actual API was recorded after each leaf
     assert any(a.startswith("def create_user(") for a in c.files["app/crud/user.py"]["api"])
+    # a unique field gets a lookup function the router can use
+    assert any(a.startswith("def get_user_by_email(") for a in c.files["app/crud/user.py"]["api"])
     # models and schemas are written from the contract, and their API is known to later leaves
     for p in ("app/models/user.py", "app/schemas/user.py"):
         assert c.files[p].get("fixed")
@@ -194,3 +196,22 @@ def test_module_named_in_the_error_message_is_the_first_suspect(tmp_path):
             "supported by FastAPI. Please update the response model "
             "<class 'app.schemas.user.UserCreate'>.\n")
     assert v._blame_from_traceback(text, [])[:2] == ["app/schemas/user.py", "app/routers/user.py"]
+
+
+def test_call_with_a_keyword_the_function_does_not_take_is_rejected():
+    """Seen with real qwen2.5-coder:3b: `get_user(db, email=data.email)` where get_user takes
+    (db, user_id); eight fix rounds bounced between the router and the CRUD file."""
+    from orchestrator.profiles.fastapi_crud.contracts import Contracts
+    from orchestrator.profiles.fastapi_crud.executor import check_code
+    c = Contracts(Path("unused.json"))
+    c.data["files"] = {
+        "app/crud/user.py": {"api": ["def get_user(db: Session, user_id: int) -> User | None",
+                                     "def get_user_by_email(db: Session, email: str) -> User | None"]},
+        "app/routers/user.py": {"requires": []},
+    }
+    code = ("from app.crud.user import get_user, get_user_by_email\n\n"
+            "def create(data, db):\n"
+            "    if get_user(db, email=data.email):\n        return None\n"
+            "    return get_user_by_email(db, email=data.email)\n")
+    problems = check_code(code, "app/routers/user.py", c, ["app/crud/user.py"])
+    assert len(problems) == 1 and "`get_user(..., email=...)`: it has no parameter `email`" in problems[0]
