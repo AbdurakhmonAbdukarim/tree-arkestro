@@ -34,9 +34,16 @@ def safe_path(path: str) -> str | None:
 def strip_workspace(path: str, workspace) -> str:
     """Paths are relative to the workspace, but models copy its own location from error
     messages ("runs/a/workspace/average_grade.py"). Drop any prefix that names it."""
-    p = re.sub(r"/+", "/", str(path or "").strip().strip("`'\"").replace("\\", "/"))
-    if workspace is None or not p:
-        return p
+    p = str(path or "").strip().strip("`'\"")
+    rest = _after_workspace(p, workspace)
+    return p.replace("\\", "/") if rest is None else rest
+
+
+def _after_workspace(path: str, workspace) -> str | None:
+    """The part of path after a prefix naming the workspace, or None if there is none."""
+    if workspace is None or not path:
+        return None
+    p = re.sub(r"/+", "/", path.replace("\\", "/"))
     parts = [x for x in Path(workspace).resolve().as_posix().split("/") if x]
     low = p.lower()
     for i in range(len(parts)):  # longest prefix first, down to just "workspace/"
@@ -44,7 +51,18 @@ def strip_workspace(path: str, workspace) -> str:
         idx = low.find(prefix)
         if idx != -1 and (idx == 0 or low[idx - 1] in "/:"):
             return p[idx + len(prefix):]
-    return p
+    return None
+
+
+PATH_TOKEN = re.compile(r"[\w.:-]*[/\\][\w./\\:-]+")
+
+
+def command_in_workspace(command: str, workspace) -> str:
+    """'python runs/a/workspace/avg.py' -> 'python avg.py' (commands run in the workspace)."""
+    def fix(m):
+        rest = _after_workspace(m.group(0), workspace)
+        return m.group(0) if rest is None else (rest or ".")
+    return PATH_TOKEN.sub(fix, command) if workspace is not None else command
 
 
 def profiles_text() -> str:
@@ -269,7 +287,8 @@ def _apply_leaf(node: TaskNode, data: dict, workspace=None) -> bool:
             return False
         node.path = path
     elif action == "run_command":
-        node.command = str(data.get("command") or "").strip()  # may be chosen at run time
+        # may be chosen at run time; it runs inside the workspace, so paths in it are relative
+        node.command = command_in_workspace(str(data.get("command") or "").strip(), workspace)
     elif action == "profile":
         name = str(data.get("profile") or "").strip()
         if name not in PROFILES:

@@ -212,3 +212,10 @@ def test_paths_that_name_the_workspace_are_made_relative(tmp_path):
     assert strip_workspace("workspace/avg.py", ws) == "avg.py"
     assert strip_workspace("src/app.py", ws) == "src/app.py"
     assert safe_path(strip_workspace(str(ws.resolve()) + "/avg.py", ws)) == "avg.py"
+    # the same mistake inside commands, which run in the workspace
+    from orchestrator.core.decompose import command_in_workspace
+    assert command_in_workspace("python runs/a/workspace/average_grade.py", ws) == \
+        "python average_grade.py"
+    assert command_in_workspace(r"python runs\a\workspace\src\x.py --in data/g.csv", ws) == \
+        "python src/x.py --in data/g.csv"
+    assert command_in_workspace("curl https://example.com/a/b", ws) == "curl https://example.com/a/b"
