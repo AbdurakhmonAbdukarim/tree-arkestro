@@ -215,3 +215,18 @@ def test_call_with_a_keyword_the_function_does_not_take_is_rejected():
             "    return get_user_by_email(db, email=data.email)\n")
     problems = check_code(code, "app/routers/user.py", c, ["app/crud/user.py"])
     assert len(problems) == 1 and "`get_user(..., email=...)`: it has no parameter `email`" in problems[0]
+
+
+def test_well_known_names_used_without_import_are_imported():
+    """Seen with real qwen2.5-coder:3b on every run: `Body(...)` used, never imported."""
+    from orchestrator.profiles.fastapi_crud.stack import missing_imports_added
+    code = ("from fastapi import APIRouter, Depends\n\n"
+            "def create(data: LessonCreate = Body(...), db: Session = Depends(get_db)):\n"
+            "    return data\n")
+    fixed = missing_imports_added(code)
+    assert fixed.startswith("from sqlalchemy.orm import Session\nfrom fastapi import APIRouter, Depends, Body\n")
+    ok = "from fastapi import Body\n\nx = Body(None)\n"
+    assert missing_imports_added(ok) == ok
+    # a local definition of the same name is not touched
+    local = "def status():\n    return 1\n\nstatus()\n"
+    assert missing_imports_added(local) == local

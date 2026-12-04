@@ -7,6 +7,7 @@ and a deterministic CRUD smoke test generated from the contracts.
 """
 from __future__ import annotations
 
+import ast
 import re
 
 NAME = "fastapi"
@@ -112,9 +113,51 @@ def no_shadowed_crud_names(code: str) -> str:
     return code
 
 
+KNOWN_IMPORTS = {
+    **{n: "fastapi" for n in ("APIRouter", "Body", "Depends", "FastAPI", "HTTPException", "Path",
+                              "Query", "Response", "status")},
+    **{n: "typing" for n in ("Optional", "List", "Dict", "Any", "Union")},
+    "Session": "sqlalchemy.orm",
+    **{n: "pydantic" for n in ("BaseModel", "ConfigDict", "Field")},
+}
+
+
+def missing_imports_added(code: str) -> str:
+    """Well-known names used but never imported (`Body(...)` without importing it, seen with
+    qwen2.5-coder:3b on every real run): add the import."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    defined = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            defined |= {(a.asname or a.name).split(".")[0] for a in node.names}
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            defined.add(node.id)
+        elif isinstance(node, ast.arg):
+            defined.add(node.arg)
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    missing: dict[str, list[str]] = {}
+    for name in sorted(used - defined):
+        if name in KNOWN_IMPORTS:
+            missing.setdefault(KNOWN_IMPORTS[name], []).append(name)
+    for mod, names in missing.items():
+        m = re.search(rf"^from {re.escape(mod)} import ([^()\n]+)$", code, re.M)
+        if m:
+            code = code[:m.end()] + ", " + ", ".join(names) + code[m.end():]
+        else:
+            fut = re.search(r"^from __future__ import .*\n", code, re.M)
+            at = fut.end() if fut else 0
+            code = code[:at] + f"from {mod} import {', '.join(names)}\n" + code[at:]
+    return code
+
+
 def repair_known_mistakes(code: str) -> str:
     code = no_pydantic_v1(without_emailstr(code))
-    return no_shadowed_crud_names(typing_imports_fixed(code))
+    return missing_imports_added(no_shadowed_crud_names(typing_imports_fixed(code)))
 
 
 # ---------------------------------------------------------------- fixed files
