@@ -114,6 +114,36 @@ def test_profile_handles_crud_node(tmp_path):
     assert (Paths(out).workspace / "backend" / "app" / "main.py").exists()
 
 
+def test_children_repeating_other_steps_are_dropped(tmp_path):
+    """Seen with real qwen2.5-coder:3b: every sub-task was re-split into the whole goal."""
+    def replan_everything(tag, system, user):
+        if tag.startswith("decide.root"):
+            return json.dumps({"decision": "split", "children": [
+                {"title": "Create sample grades.csv file", "goal": "create grades.csv"},
+                {"title": "Write Python script to read grades.csv", "goal": "write avg.py"},
+                {"title": "Run the Python script", "goal": "run avg.py"}]})
+        if tag.startswith("decide.") and "PLAN ONLY THIS TASK:\nwrite avg.py" in user:
+            if "OTHER STEPS ALREADY DO THIS" in user and "Run the Python script" in user:
+                return json.dumps({"decision": "split", "children": [
+                    {"title": "Create grades.csv", "goal": "create grades.csv"},
+                    {"title": "Write Python script", "goal": "write avg.py"},
+                    {"title": "Run Python script", "goal": "run avg.py"}]})
+            return json.dumps({"decision": "leaf", "action": "write_file", "path": "avg.py"})
+        if tag.startswith("decide.") and "run avg.py" in user.split("Done when")[0]:
+            return json.dumps({"decision": "leaf", "action": "run_command", "command": "x"})
+        if tag.startswith("decide."):
+            return json.dumps({"decision": "leaf", "action": "write_file", "path": "grades.csv"})
+        raise AssertionError(tag)
+
+    out = tmp_path / "run"
+    llm = LoggingBackend(ScriptedBackend(replan_everything), Paths(out).logs, 8192)
+    assert cli.cmd_plan(args_for(out), llm=llm) == 0
+    t = TaskTree.load(Paths(out).tree)
+    leaves = [n for n in t.walk() if n.kind == "leaf"]
+    assert len(leaves) == 3 and max(n.depth for n in t.walk()) == 1
+    assert t.nodes["write_python_script_to_read_grades_csv"[:32]].path == "avg.py"
+
+
 def test_dangerous_command_warnings():
     assert "deletes files recursively" in warnings_for("rm -rf build")
     assert "deletes files recursively" in warnings_for("Remove-Item dist -Recurse -Force")

@@ -15,10 +15,19 @@ FILES IN THE WORKSPACE:
 DECIDE_SYSTEM = ("You are the planner of an executor that can only do one small step at a time. "
                  "Reply with JSON only.")
 
-DECIDE_USER = CONTEXT + """
-CURRENT TASK ({where}):
+DECIDE_USER = """PLAN ONLY THIS TASK:
 {goal}
 Done when: {done_when}
+
+Background, do not plan it: this task is part of "{main_goal_short}".
+OTHER STEPS ALREADY DO THIS - never include their work in your answer:
+{others}
+
+RESULTS OF EARLIER STEPS:
+{earlier}
+
+FILES IN THE WORKSPACE:
+{files}
 
 One step is exactly ONE of these actions:
 - "write_file": create or rewrite ONE file. Give "path" (relative, like "src/app.js").
@@ -32,8 +41,8 @@ Decide:
   must be done. Each goal must be self-contained and name the concrete files, names and
   values it needs:
   {{"decision": "split", "children": [{{"title": "short name", "goal": "...", "done_when": "..."}}]}}
-A task that needs several files, several commands or a long text MUST be split.
-Do not repeat work that the earlier steps already did.
+Prefer ONE step. Split only if THIS task itself needs several files, several commands
+or a long text. Never split a task into the same work the OTHER STEPS do.
 {force}"""
 
 PROFILE_LINE = ('- "profile": hand the WHOLE task to a ready-made pipeline. Give "profile" and '

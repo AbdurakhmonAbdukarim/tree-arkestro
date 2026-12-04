@@ -51,8 +51,9 @@ class FakeGeneric:
             if kind == "integrate":
                 return json.dumps({"done": True, "summary": "backend built"})
         if self.scenario == "always_split":
-            if kind == "decide":
-                return split(("a", "part a", ""), ("b", "part b", ""))
+            if kind == "decide":  # ignores "must be one step", like a small model can
+                k = sum(self.count.values())
+                return split((f"part {k}a", f"part {k}a", ""), (f"part {k}b", f"part {k}b", ""))
             if kind == "answer":
                 return "did it"
             if kind == "integrate":
