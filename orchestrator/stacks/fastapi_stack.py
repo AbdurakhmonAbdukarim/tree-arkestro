@@ -1,0 +1,284 @@
+"""Stack profile: Python + FastAPI + SQLAlchemy 2 + Pydantic v2, SQLite.
+
+The stack owns everything that should not be left to a 3B model's judgement:
+the file layout, the dependency edges between files, the required names and
+signatures in each file, fixed boilerplate (database.py, package __init__ files),
+and a deterministic CRUD smoke test generated from the contracts.
+"""
+from __future__ import annotations
+
+import re
+
+NAME = "fastapi"
+
+ALLOWED_IMPORT_ROOTS = {
+    "fastapi", "sqlalchemy", "pydantic", "starlette", "typing", "typing_extensions",
+    "datetime", "decimal", "enum", "uuid", "os", "re", "json", "math", "hashlib", "hmac",
+    "secrets", "base64", "time", "logging", "dataclasses", "functools", "collections",
+    "contextlib", "__future__", "jwt", "passlib", "bcrypt", "app",
+}
+
+SQLA_TYPE = {"int": "Integer", "str": "String", "bool": "Boolean", "float": "Float",
+             "datetime": "DateTime", "date": "Date"}
+PY_TYPE = {"int": "int", "str": "str", "bool": "bool", "float": "float",
+           "datetime": "datetime", "date": "date"}
+
+RULES = """Stack rules:
+- Python 3.10+, FastAPI, SQLAlchemy 2.0, Pydantic v2. Database is SQLite.
+- SQLAlchemy models: classic style, e.g. `id = Column(Integer, primary_key=True, index=True)`.
+  Types: int->Integer, str->String, bool->Boolean, float->Float, datetime->DateTime, date->Date.
+- Pydantic v2 only: `model_config = ConfigDict(from_attributes=True)`, `data.model_dump()`,
+  `data.model_dump(exclude_unset=True)`. Never use `orm_mode`, `.dict()` or `from_orm`.
+- The id of every entity is `int`. Never use UUID, str or Long for ids.
+- Import project code only from the modules listed under DEPENDENCIES, exactly as shown.
+- Database sessions come from `from app.database import get_db` and the type is
+  `from sqlalchemy.orm import Session`."""
+
+
+# ---------------------------------------------------------------- fixed files
+
+DATABASE_PY = '''from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+DATABASE_URL = "sqlite:///./app.db"
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+'''
+
+CONFTEST_PY = '''import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.database import Base, get_db
+from app.main import app
+
+engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                       poolclass=StaticPool)
+TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+@pytest.fixture()
+def client():
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+'''
+
+REQUIREMENTS = "fastapi\nuvicorn\nsqlalchemy>=2.0\npydantic>=2.0\npytest\nhttpx\n"
+
+
+def _sample(field: dict, n: int):
+    t, name = field["type"], field["name"]
+    if t == "int":
+        return 10 + n
+    if t == "float":
+        return 1.5 + n
+    if t == "bool":
+        return n % 2 == 0
+    if t == "datetime":
+        return f"2025-01-0{n + 1}T10:00:00"
+    if t == "date":
+        return f"2025-01-0{n + 1}"
+    if "email" in name:
+        return f"user{n}@example.com"
+    return f"{name}_{n}"
+
+
+def smoke_test(entities: list[dict]) -> str:
+    """One CRUD round-trip per entity, from the contracts alone."""
+    out = ['"""Generated from contracts.json - do not edit. Checks every CRUD endpoint."""', ""]
+    for e in entities:
+        p, s = e["plural"], e["snake"]
+        payload = {f["name"]: _sample(f, 0) for f in e["fields"]}
+        second = {f["name"]: _sample(f, 1) for f in e["fields"]}
+        comparable = [f["name"] for f in e["fields"] if f["type"] in ("int", "str", "bool")]
+        upd = next((f for f in e["fields"] if f["type"] in ("str", "int")), None)
+        upd_payload = {upd["name"]: _sample(upd, 2)} if upd else {}
+        out += [
+            f"def test_{s}_crud(client):",
+            f"    payload = {payload!r}",
+            f"    r = client.post('/{p}/', json=payload)",
+            f"    assert r.status_code in (200, 201), ('POST /{p}/', r.status_code, r.text)",
+            "    created = r.json()",
+            "    assert isinstance(created.get('id'), int), ('id must be int', created)",
+            f"    for key in {comparable!r}:",
+            "        assert created[key] == payload[key], (key, created)",
+            f"    r = client.post('/{p}/', json={second!r})",
+            f"    assert r.status_code in (200, 201), ('second POST /{p}/', r.status_code, r.text)",
+            "",
+            f"    r = client.get('/{p}/')",
+            f"    assert r.status_code == 200, ('GET /{p}/', r.status_code, r.text)",
+            "    assert isinstance(r.json(), list) and len(r.json()) == 2, r.json()",
+            "",
+            f"    r = client.get(f'/{p}/{{created[\"id\"]}}')",
+            f"    assert r.status_code == 200, ('GET /{p}/{{id}}', r.status_code, r.text)",
+            "    assert r.json()['id'] == created['id']",
+            f"    r = client.get('/{p}/999999')",
+            f"    assert r.status_code == 404, ('GET missing /{p}/{{id}} must be 404', r.status_code)",
+            "",
+            f"    r = client.put(f'/{p}/{{created[\"id\"]}}', json={upd_payload!r})",
+            f"    assert r.status_code == 200, ('PUT /{p}/{{id}}', r.status_code, r.text)",
+        ]
+        if upd:
+            out.append(f"    assert r.json()[{upd['name']!r}] == {upd_payload[upd['name']]!r}, r.json()")
+        out += [
+            f"    r = client.put('/{p}/999999', json={upd_payload!r})",
+            f"    assert r.status_code == 404, ('PUT missing /{p}/{{id}} must be 404', r.status_code)",
+            "",
+            f"    r = client.delete(f'/{p}/{{created[\"id\"]}}')",
+            f"    assert r.status_code in (200, 204), ('DELETE /{p}/{{id}}', r.status_code, r.text)",
+            f"    r = client.get(f'/{p}/{{created[\"id\"]}}')",
+            "    assert r.status_code == 404, ('GET after DELETE must be 404', r.status_code)",
+            f"    r = client.delete('/{p}/999999')",
+            f"    assert r.status_code == 404, ('DELETE missing /{p}/{{id}} must be 404', r.status_code)",
+            "", "",
+        ]
+    return "\n".join(out).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------- planned files
+
+def entity_files(e: dict) -> dict[str, dict]:
+    N, s, p = e["name"], e["snake"], e["plural"]
+    model, schema, crud, router = (f"app/models/{s}.py", f"app/schemas/{s}.py",
+                                   f"app/crud/{s}.py", f"app/routers/{s}.py")
+    return {
+        model: {
+            "purpose": f"SQLAlchemy model for {N}, table `{p}`.",
+            "requires": [f"class {N}(Base): __tablename__ = '{p}'; id = Column(Integer, primary_key=True, index=True); one Column per field"],
+            "uses": ["app/database.py"], "entities": [N], "layer": "model",
+        },
+        schema: {
+            "purpose": f"Pydantic v2 schemas for {N}.",
+            "requires": [
+                f"class {N}Create(BaseModel): all fields (optional fields default None)",
+                f"class {N}Update(BaseModel): every field Optional, default None",
+                f"class {N}Read(BaseModel): id: int + all fields; model_config = ConfigDict(from_attributes=True)",
+            ],
+            "uses": [], "entities": [N], "layer": "schema",
+        },
+        crud: {
+            "purpose": f"Database functions for {N}. Plain functions, no classes.",
+            "requires": [
+                f"def create_{s}(db: Session, data: {N}Create) -> {N}",
+                f"def get_{s}(db: Session, {s}_id: int) -> {N} | None",
+                f"def list_{p}(db: Session, skip: int = 0, limit: int = 100) -> list[{N}]",
+                f"def update_{s}(db: Session, {s}_id: int, data: {N}Update) -> {N} | None   # only fields that were sent",
+                f"def delete_{s}(db: Session, {s}_id: int) -> bool   # False if not found",
+            ],
+            "uses": [model, schema], "entities": [N], "layer": "crud",
+        },
+        router: {
+            "purpose": f"FastAPI router for {N} CRUD under /{p}.",
+            "requires": [
+                f'router = APIRouter(prefix="/{p}", tags=["{p}"])',
+                f'POST "/" status_code=201 response_model={N}Read -> create_{s}',
+                f'GET "/" response_model=list[{N}Read] -> list_{p}',
+                f'GET "/{{{s}_id}}" response_model={N}Read, 404 if missing',
+                f'PUT "/{{{s}_id}}" body {N}Update, response_model={N}Read, 404 if missing',
+                f'DELETE "/{{{s}_id}}" status_code=204, 404 if missing',
+            ],
+            "uses": [crud, schema, "app/database.py"], "entities": [N], "layer": "router",
+        },
+    }
+
+
+def plan_files(entities: list[dict], extras: list[dict]) -> tuple[dict[str, dict], dict[str, str]]:
+    """Return (planned files the LLM will write, fixed files written verbatim)."""
+    planned: dict[str, dict] = {}
+    for e in entities:
+        planned.update(entity_files(e))
+    routers = [f"app/routers/{e['snake']}.py" for e in entities]
+
+    fixed: dict[str, str] = {
+        "app/__init__.py": "", "app/models/__init__.py": "", "app/schemas/__init__.py": "",
+        "app/crud/__init__.py": "", "app/routers/__init__.py": "",
+        "app/database.py": DATABASE_PY, "tests/__init__.py": "",
+        "tests/conftest.py": CONFTEST_PY, "tests/test_crud_smoke.py": smoke_test(entities),
+        "requirements.txt": REQUIREMENTS,
+    }
+
+    for x in extras:
+        path = x["path"]
+        if path in planned or path in fixed:
+            continue
+        uses = [u for u in x.get("uses", []) if u in planned or u in fixed]
+        planned[path] = {"purpose": x.get("purpose", ""), "requires": x.get("requires", []),
+                         "uses": uses or ["app/database.py"], "entities": [], "layer": "extra"}
+        parts = path.split("/")[:-1]
+        for i in range(2, len(parts) + 1):
+            fixed.setdefault("/".join(parts[:i]) + "/__init__.py", "")
+
+    planned["app/main.py"] = {
+        "purpose": "FastAPI application: creates `app`, creates tables, includes every router.",
+        "requires": [
+            "app = FastAPI(title=<project name>)",
+            "Base.metadata.create_all(bind=engine) at import time",
+            "app.include_router(...) for every router listed in DEPENDENCIES",
+        ],
+        "uses": ["app/database.py"] + routers + [f"app/models/{e['snake']}.py" for e in entities],
+        "entities": [], "layer": "main",
+    }
+    return planned, fixed
+
+
+EXTRA_PATH = re.compile(r"^app/[a-z_][a-z0-9_]*(/[a-z_][a-z0-9_]*)*\.py$")
+
+
+def valid_extra_path(path: str) -> bool:
+    return bool(EXTRA_PATH.match(path)) and not path.endswith("__init__.py")
+
+
+def render_entities(entities: list[dict]) -> str:
+    lines = []
+    for e in entities:
+        cols = [f"id: int (primary key)"]
+        for f in e["fields"]:
+            flags = ("required" if f["required"] else "optional") + (", unique" if f["unique"] else "")
+            cols.append(f"{f['name']}: {f['type']} ({flags})")
+        lines.append(f"{e['name']} (table {e['plural']}): " + "; ".join(cols))
+    return "\n".join(lines)
+
+
+def fallback_groups(files: list[str], planned: dict[str, dict]) -> list[dict]:
+    """Deterministic split used when the model's split is unusable.
+
+    Root: one group per entity (+ app wiring). Below that: one leaf per file.
+    """
+    by_entity: dict[str, list[str]] = {}
+    for f in files:
+        ents = planned.get(f, {}).get("entities") or []
+        key = ents[0] if ents else "app"
+        by_entity.setdefault(key, []).append(f)
+    if len(by_entity) > 1:
+        return [{"title": f"{k} module" if k != "app" else "app wiring",
+                 "spec": f"Everything for {k}." if k != "app" else "Application wiring and extras.",
+                 "files": v} for k, v in by_entity.items()]
+    return [{"title": planned.get(f, {}).get("layer", "file") + " " + f.rsplit("/", 1)[-1][:-3],
+             "spec": planned.get(f, {}).get("purpose", ""), "files": [f]} for f in files]

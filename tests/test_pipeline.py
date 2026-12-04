@@ -1,0 +1,136 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from orchestrator import cli
+from orchestrator.contracts import Contracts, extract_api, normalize_entities, required_names
+from orchestrator.executor import check_code
+from orchestrator.llm import LoggingBackend, ScriptedBackend, parse_json_reply
+from orchestrator.planner import PlanConfig, validate_split
+from orchestrator.tree import COMPLETED, Tree
+
+from fake_model import FakeQwen
+
+
+def args_for(out: Path, **kw):
+    ns = cli.build_parser().parse_args(["run", "build a school API", "-o", str(out)])
+    ns.python = sys.executable
+    for k, v in kw.items():
+        setattr(ns, k, v)
+    return ns
+
+
+def run_pipeline(out: Path, mistakes: bool):
+    fake = FakeQwen(mistakes=mistakes)
+    backend = ScriptedBackend(fake)
+    ws = cli.Workspace(out)
+    llm = LoggingBackend(backend, ws.logs, 8192)
+    a = args_for(out)
+    assert cli.cmd_plan(a, llm=llm) == 0
+    rc = cli.cmd_build(a, llm=llm)
+    return rc, backend, ws
+
+
+def test_full_pipeline_clean(tmp_path):
+    rc, backend, ws = run_pipeline(tmp_path / "run", mistakes=False)
+    assert rc == 0
+    tree = Tree.load(ws.tree_path)
+    leaves = tree.leaves()
+    assert all(n.status == COMPLETED for n in leaves)
+    assert len(leaves) == 9  # 4 files x 2 entities + main
+    # one fresh session per leaf: each leaf prompt was a separate call
+    assert sum(1 for tag, _ in backend.calls if tag.startswith("leaf.")) == 9
+    # the tree is nested, not flat
+    assert max(n.depth for n in leaves) >= 2
+    # contract normalisation: Long -> int, Lessons -> Lesson
+    c = Contracts.load(ws.contracts_path)
+    user = c.entity("User")
+    assert {f["name"]: f["type"] for f in user["fields"]}["age"] == "int"
+    assert c.entity("Lesson") is not None
+    # actual API was recorded after each leaf
+    assert any(a.startswith("def create_user(") for a in c.files["app/crud/user.py"]["api"])
+
+
+def test_pipeline_recovers_from_small_model_mistakes(tmp_path):
+    rc, backend, ws = run_pipeline(tmp_path / "run", mistakes=True)
+    assert rc == 0
+    crud_calls = [u for t, u in backend.calls
+                  if t.startswith("leaf.") and "WRITE FILE: app/crud/user.py" in u]
+    # wrong import `Users` was caught statically and retried in a fresh session
+    assert len(crud_calls) == 2
+    assert "`Users` does not exist in app.models.user" in crud_calls[1]
+    assert "YOUR PREVIOUS ATTEMPT" not in crud_calls[0]
+    # missing 404 on DELETE was caught by the smoke test and repaired by a fix node
+    fix_calls = [u for t, u in backend.calls if t.startswith("fix.")]
+    assert len(fix_calls) == 1 and "FILE TO FIX: app/routers/user.py" in fix_calls[0]
+    assert "DELETE missing" in fix_calls[0]
+    tree = Tree.load(ws.tree_path)
+    assert any(n.fix_of for n in tree.nodes.values())
+
+
+def test_resume_skips_completed_leaves(tmp_path):
+    out = tmp_path / "run"
+    rc, backend, ws = run_pipeline(out, mistakes=False)
+    assert rc == 0
+    backend2 = ScriptedBackend(FakeQwen())
+    assert cli.cmd_build(args_for(out), llm=LoggingBackend(backend2, ws.logs, 8192)) == 0
+    assert not any(t.startswith("leaf.") for t, _ in backend2.calls)
+
+
+def test_split_validation_keeps_every_file_once():
+    files = ["a.py", "b.py", "c.py", "d.py"]
+    cfg = PlanConfig()
+    g = validate_split({"groups": [{"title": "x", "files": ["a.py", "b.py", "zzz.py"]},
+                                   {"title": "y", "files": ["b.py", "c.py"]}]}, files, cfg)
+    flat = [f for grp in g for f in grp["files"]]
+    assert sorted(flat) == files            # d.py rescued, b.py not duplicated, zzz dropped
+    assert validate_split({"groups": [{"title": "all", "files": files}]}, files, cfg) is None
+
+
+def test_entity_normalisation():
+    ents, warns = normalize_entities([{"name": "Users", "fields": [
+        {"name": "id", "type": "UUID"}, {"name": "createdAt", "type": "timestamp"},
+        {"name": "score", "type": "weird"}]}])
+    e = ents[0]
+    assert e["name"] == "User" and e["plural"] == "users"
+    assert [f["name"] for f in e["fields"]] == ["created_at", "score"]   # model's id dropped
+    assert e["fields"][0]["type"] == "datetime" and e["fields"][1]["type"] == "str"
+    assert warns
+
+
+def test_required_names_and_api():
+    assert required_names(["def create_user(db: Session) -> User", "class User(Base): x",
+                           'router = APIRouter(prefix="/u")', 'POST "/" status_code=201',
+                           "make_token"]) == ["create_user", "User", "router", "make_token"]
+    api = extract_api("class A(Base):\n    __tablename__ = 'as'\n    x: int\n\n"
+                      "def f(a: int, b=2) -> str:\n    return ''\n\nrouter = 1\n")
+    assert api == ["class A(Base): __tablename__ = 'as'; x: int",
+                   "def f(a: int, b=2) -> str", "router = 1"]
+
+
+def test_check_code_rejects_cross_file_drift(tmp_path):
+    c = Contracts(tmp_path / "c.json")
+    c.data["files"] = {
+        "app/models/user.py": {"requires": ["class User(Base)"], "uses": [],
+                               "api": ["class User(Base): id = Column(Integer)"]},
+        "app/crud/user.py": {"requires": ["def get_user(db, user_id: int)"],
+                             "uses": ["app/models/user.py"], "api": []},
+    }
+    bad = "from app.models.user import UserModel\nfrom app.lessons import x\nimport requests\n"
+    problems = check_code(bad, "app/crud/user.py", c, ["app/models/user.py"])
+    text = "\n".join(problems)
+    assert "`get_user` is required" in text
+    assert "`UserModel` does not exist" in text
+    assert "imports `app.lessons`" in text
+    assert "unknown library `requests`" in text
+    good = "from app.models.user import User\n\ndef get_user(db, user_id: int):\n    return None\n"
+    assert check_code(good, "app/crud/user.py", c, ["app/models/user.py"]) == []
+
+
+def test_parse_json_reply_tolerates_prose():
+    assert parse_json_reply('Sure!\n```json\n{"a": 1}\n```') == {"a": 1}
+    assert parse_json_reply('result: {"a": [1, 2]} done') == {"a": [1, 2]}
+    with pytest.raises(ValueError):
+        parse_json_reply("no json here")

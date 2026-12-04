@@ -1,0 +1,8 @@
+# The orchestrator itself uses only the standard library.
+# These are needed to verify (import + pytest) the FastAPI projects it generates.
+fastapi
+uvicorn
+sqlalchemy>=2.0
+pydantic>=2.0
+pytest
+httpx
