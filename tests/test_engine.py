@@ -1,4 +1,4 @@
-import json
+﻿import json
 import sys
 from pathlib import Path
 
@@ -122,8 +122,8 @@ def test_children_repeating_other_steps_are_dropped(tmp_path):
                 {"title": "Create sample grades.csv file", "goal": "create grades.csv"},
                 {"title": "Write Python script to read grades.csv", "goal": "write avg.py"},
                 {"title": "Run the Python script", "goal": "run avg.py"}]})
-        if tag.startswith("decide.") and "PLAN ONLY THIS TASK:\nwrite avg.py" in user:
-            if "OTHER STEPS ALREADY DO THIS" in user and "Run the Python script" in user:
+        if tag.startswith("decide.") and "TASK:\nwrite avg.py" in user:
+            if "OTHER PARTS ALREADY DO THIS" in user and "Run the Python script" in user:
                 return json.dumps({"decision": "split", "children": [
                     {"title": "Create grades.csv", "goal": "create grades.csv"},
                     {"title": "Write Python script", "goal": "write avg.py"},

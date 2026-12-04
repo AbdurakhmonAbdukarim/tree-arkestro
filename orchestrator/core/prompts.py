@@ -12,60 +12,60 @@ FILES IN THE WORKSPACE:
 
 # ------------------------------------------------------------------ decompose
 
-DECIDE_SYSTEM = ("You are the planner of an executor that can only do one small step at a time. "
-                 "Reply with JSON only.")
+DECIDE_SYSTEM = ("You list the concrete parts needed to finish a task, for an executor that "
+                 "does one small part at a time. Reply with JSON only.")
 
-DECIDE_USER = """PLAN ONLY THIS TASK:
+# The model is not asked "is this one step?" (a 3B model answers that badly in both
+# directions). It is asked for the concrete outputs; a concrete output becomes a step at
+# once and is never planned again. Only "subtask" parts are planned further.
+DECIDE_USER = """TASK:
 {goal}
 Done when: {done_when}
-
-Background, do not plan it: this task is part of "{main_goal_short}".
-OTHER STEPS ALREADY DO THIS - never include their work in your answer:
-{others}
-
+{background}
 RESULTS OF EARLIER STEPS:
 {earlier}
 
 FILES IN THE WORKSPACE:
 {files}
 
-One step is exactly ONE of these actions:
-- "write_file": create or rewrite ONE file. Give "path" (relative, like "src/app.js").
-- "run_command": run ONE shell command in the workspace. Give "command".
-- "answer": write ONE piece of text (explanation, analysis, plan, short document).
-{profiles}
-Decide:
-- If the current task is one step, reply:
-  {{"decision": "leaf", "action": "...", "path": "...", "command": "...", "profile": "..."}}
-- Otherwise split it into {min_children} to {max_children} smaller tasks, in the order they
-  must be done. Each goal must be self-contained and name the concrete files, names and
-  values it needs:
-  {{"decision": "split", "children": [{{"title": "short name", "goal": "...", "done_when": "..."}}]}}
-Prefer ONE step. Split only if THIS task itself needs several files, several commands
-or a long text. Never split a task into the same work the OTHER STEPS do.
+List the concrete parts needed to finish THIS task, in the order they must be done.
+Each part has a "kind":
+- "write_file": one file. Give "path" (relative, like "src/app.py").
+- "run_command": one shell command. Give "command".
+- "answer": one piece of text (explanation, analysis, plan, short document).
+{profiles}- "subtask": a bigger piece of work that needs several files or commands; it is planned later.
+If THIS task is only one file, one command or one text, list exactly ONE part.
+Use at most {max_children} parts. Every part needs "kind", "title" and "goal"; the goal
+must name the exact files, names and values it uses.
+Reply: {{"parts": [{{"kind": "...", "title": "...", "goal": "...", "path": "...", "command": "..."}}]}}
 {force}"""
 
-PROFILE_LINE = ('- "profile": hand the WHOLE task to a ready-made pipeline. Give "profile" and '
-                '"path" (output folder). Available:\n{lines}')
+BACKGROUND = """
+This task is one part of: "{main_goal_short}"
+OTHER PARTS ALREADY DO THIS - do not list their work:
+{others}
+"""
 
-FORCE_LEAF = "This task MUST be done as one single step: reply with \"decision\": \"leaf\"."
+PROFILE_LINE = ('- "profile": hand the whole work to a ready-made pipeline. Give "profile" and '
+                '"path" (output folder). Available:\n{lines}\n')
+
+FORCE_LEAF = 'THIS task must be exactly ONE part, and its kind must not be "subtask".'
+
+PART_KINDS = ["write_file", "run_command", "answer", "profile", "subtask"]
 
 DECIDE_SCHEMA = {
     "type": "object",
-    "properties": {
-        "decision": {"type": "string", "enum": ["leaf", "split"]},
-        "action": {"type": "string"},
-        "path": {"type": "string"},
-        "command": {"type": "string"},
-        "profile": {"type": "string"},
-        "children": {"type": "array", "items": {
-            "type": "object",
-            "properties": {"title": {"type": "string"}, "goal": {"type": "string"},
-                           "done_when": {"type": "string"}},
-            "required": ["title", "goal"],
-        }},
-    },
-    "required": ["decision"],
+    "properties": {"parts": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": PART_KINDS},
+            "title": {"type": "string"}, "goal": {"type": "string"},
+            "done_when": {"type": "string"}, "path": {"type": "string"},
+            "command": {"type": "string"}, "profile": {"type": "string"},
+        },
+        "required": ["kind", "title", "goal"],
+    }}},
+    "required": ["parts"],
 }
 
 # ------------------------------------------------------------------ leaf actions

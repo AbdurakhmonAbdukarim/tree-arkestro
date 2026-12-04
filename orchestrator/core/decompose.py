@@ -1,9 +1,11 @@
-"""Decompose: one fresh session per node decides 'one step' or 'split into children'.
+"""Decompose: one fresh session per node lists the concrete parts of that node.
 
-The model's reply is validated; invalid replies are retried, a split that makes no
-progress (one child) is retried as a forced single step, and at max depth the node is
-forced to be one step. If the model still cannot answer, the node becomes an `answer`
-step, so planning always terminates.
+A concrete part (one file, one command, one text, one profile) becomes a step at once
+and is never planned again; only "subtask" parts are planned further, on their own turn.
+So depth grows only where the work is really bigger. Replies are validated: parts that
+repeat another step's work are dropped, a single vague part is re-asked as one concrete
+step, at max depth the node must be one step, and if the model still cannot answer the
+step is guessed from the task's own words, so planning always terminates.
 """
 from __future__ import annotations
 
@@ -35,53 +37,61 @@ def profiles_text() -> str:
 
 def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: Settings,
               log=print) -> None:
+    """Ask for the concrete parts of this node.
+
+    one concrete part  -> this node becomes that step
+    several parts      -> a group; concrete parts become steps at once (never re-planned),
+                          "subtask" parts stay unexpanded and are planned on their own turn
+    """
     force = node.depth >= cfg.max_depth
     others = other_steps(tree, node)
-    others_text = "\n".join(f"- {o.title}: {o.goal[:120]}" for o in others[:14]) \
-        or "(none: this is the whole task)"
+    background = ""
+    if node.parent:
+        others_text = "\n".join(f"- {o.title}: {o.goal[:120]}" for o in others[:14])
+        background = prompts.BACKGROUND.format(
+            main_goal_short=" ".join(tree.root.goal.split())[:200], others=others_text or "-")
     for attempt in range(cfg.retries + 2):
         ctx = context_block(tree, node, workspace, cfg.context_budget)
         user = prompts.DECIDE_USER.format(
             **ctx, goal=node.goal, done_when=node.done_when or "the goal is achieved",
-            main_goal_short=" ".join(tree.root.goal.split())[:200], others=others_text,
-            profiles=profiles_text(), min_children=cfg.min_children,
+            background=background, profiles=profiles_text(),
             max_children=cfg.max_children, force=prompts.FORCE_LEAF if force else "")
         reply = llm.chat(prompts.DECIDE_SYSTEM, user, schema=prompts.DECIDE_SCHEMA,
                          max_tokens=1500, tag=f"decide.{node.id}").text
         try:
-            data = parse_json_reply(reply)
+            parts = to_parts(parse_json_reply(reply), node)
         except ValueError:
-            log(f"  decide {node.id}: reply is not JSON (attempt {attempt + 1})")
+            parts = None
+        if not parts:
+            log(f"  decide {node.id}: unusable reply (attempt {attempt + 1})")
             continue
-        if not isinstance(data, dict):
+        if len(parts) > cfg.max_children + 2:
+            log(f"  decide {node.id}: {len(parts)} parts is too many (attempt {attempt + 1})")
             continue
-        if data.get("decision") == "split" and not force:
-            children = _valid_children(data.get("children"), cfg)
-            if children is None:
-                log(f"  decide {node.id}: bad split (attempt {attempt + 1})")
-                continue
-            # Small models re-plan the whole goal inside a sub-task ("create csv | write
-            # script | run it" again under "write script"). Drop children that repeat work
-            # another step already owns.
-            kept = [c for c in children if not any(similar(c["title"], o.title) for o in others)]
-            if len(kept) < len(children):
-                dropped = [c["title"] for c in children if c not in kept]
-                log(f"  decide {node.id}: dropped children that repeat other steps: "
-                    + " | ".join(dropped))
-            children = kept
-            if len(children) <= 1:
-                force = True  # splitting into one part makes no progress
-                continue
-            node.kind = GROUP
-            for c in children:
-                tree.add_child(node, c["title"], c["goal"], c["done_when"])
-            log(f"  split {node.id} -> " + " | ".join(c["title"] for c in children))
-            return
-        if _apply_leaf(node, data):
-            log(f"  step  {node.id}: {node.action}"
-                + (f" {node.path}" if node.path else "") + (f" `{node.command}`" if node.command else ""))
-            return
-        log(f"  decide {node.id}: bad step (attempt {attempt + 1})")
+        # Small models re-plan the whole goal inside a part ("create csv | write script |
+        # run it" again under "write script"). Drop parts that repeat another step's work.
+        kept = [p for p in parts if not any(similar(p["title"], o.title) for o in others)]
+        if len(kept) < len(parts):
+            log(f"  decide {node.id}: dropped parts that repeat other steps: "
+                + " | ".join(p["title"] for p in parts if p not in kept))
+        parts = kept or parts[:1]
+
+        if len(parts) == 1 or force:
+            concrete = [p for p in parts if p["kind"] != "subtask"]
+            if len(parts) == 1 and concrete and apply_part(node, concrete[0]):
+                log(f"  step  {node.id}: {describe(node)}")
+                return
+            force = True  # one vague part, or a forced node: ask for one concrete step
+            continue
+
+        node.kind = GROUP
+        for p in parts:
+            child = tree.add_child(node, p["title"], p["goal"], p["done_when"])
+            if p["kind"] != "subtask" and not apply_part(child, p):
+                child.kind = "unexpanded"  # concrete but incomplete: plan it on its own turn
+        log(f"  split {node.id} -> " + " | ".join(
+            f"{tree.nodes[c].title} [{tree.nodes[c].action or 'subtask'}]" for c in node.children))
+        return
     guess_leaf(node)
     log(f"  decide {node.id}: no usable plan from the model, guessed one step: {node.action}"
         + (f" {node.path}" if node.path else ""))
@@ -155,6 +165,50 @@ def _valid_children(raw, cfg: Settings) -> list[dict] | None:
     if len(out) > cfg.max_children + 2:
         return None  # far too many: ask again rather than drop work silently
     return out
+
+
+def describe(node: TaskNode) -> str:
+    return node.action + (f" {node.path}" if node.path else "") + \
+        (f" `{node.command}`" if node.command else "")
+
+
+def to_parts(data, node: TaskNode) -> list[dict] | None:
+    """Normalise the reply to a list of parts. Also accepts the older
+    {"decision": "leaf"|"split"} shape, which models sometimes fall back to."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("decision") == "leaf":
+        raw = [{**data, "kind": data.get("action"), "title": node.title, "goal": node.goal,
+                "done_when": node.done_when}]
+    elif data.get("decision") == "split":
+        raw = [{**c, "kind": "subtask"} for c in (data.get("children") or []) if isinstance(c, dict)]
+    else:
+        raw = data.get("parts")
+    if not isinstance(raw, list):
+        return None
+    out, seen = [], set()
+    for p in raw:
+        if not isinstance(p, dict):
+            continue
+        kind = str(p.get("kind") or p.get("action") or "subtask").strip().lower()
+        if kind not in ACTIONS:
+            kind = "subtask"
+        goal = " ".join(str(p.get("goal") or "").split())
+        title = " ".join(str(p.get("title") or "").split())[:60] or goal[:40]
+        if not goal and not title:
+            continue
+        if title.lower() in seen:
+            continue
+        seen.add(title.lower())
+        out.append({"kind": kind, "title": title, "goal": (goal or title)[:1200],
+                    "done_when": str(p.get("done_when") or "").strip()[:300],
+                    "path": p.get("path", ""), "command": p.get("command", ""),
+                    "profile": p.get("profile", "")})
+    return out or None
+
+
+def apply_part(node: TaskNode, part: dict) -> bool:
+    return _apply_leaf(node, {**part, "action": part["kind"]})
 
 
 def _apply_leaf(node: TaskNode, data: dict) -> bool:
