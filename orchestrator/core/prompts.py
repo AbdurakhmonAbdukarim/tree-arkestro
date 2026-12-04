@@ -30,7 +30,8 @@ FILES IN THE WORKSPACE:
 
 List the concrete parts needed to finish THIS task, in the order they must be done.
 Each part has a "kind":
-- "write_file": one file. Give "path" (relative, like "src/app.py").
+- "write_file": one file. Give "path" relative to the workspace (like "src/app.py").
+  A script that a command runs needs its own "write_file" part before that command.
 - "run_command": one shell command. Give "command".
 - "answer": one piece of text (explanation, analysis, plan, short document).
 {profiles}- "subtask": a bigger piece of work that needs several files or commands; it is planned later.

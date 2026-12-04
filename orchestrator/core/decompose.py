@@ -10,6 +10,7 @@ step is guessed from the task's own words, so planning always terminates.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from ..llm import LLMBackend, parse_json_reply
 from ..profiles import PROFILES
@@ -27,6 +28,22 @@ def safe_path(path: str) -> str | None:
         p = p[2:]
     if not p or BAD_PATH.search(p) or p.endswith("/"):
         return None
+    return p
+
+
+def strip_workspace(path: str, workspace) -> str:
+    """Paths are relative to the workspace, but models copy its own location from error
+    messages ("runs/a/workspace/average_grade.py"). Drop any prefix that names it."""
+    p = re.sub(r"/+", "/", str(path or "").strip().strip("`'\"").replace("\\", "/"))
+    if workspace is None or not p:
+        return p
+    parts = [x for x in Path(workspace).resolve().as_posix().split("/") if x]
+    low = p.lower()
+    for i in range(len(parts)):  # longest prefix first, down to just "workspace/"
+        prefix = "/".join(parts[i:]).lower() + "/"
+        idx = low.find(prefix)
+        if idx != -1 and (idx == 0 or low[idx - 1] in "/:"):
+            return p[idx + len(prefix):]
     return p
 
 
@@ -75,10 +92,11 @@ def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: S
             log(f"  decide {node.id}: dropped parts that repeat other steps: "
                 + " | ".join(p["title"] for p in parts if p not in kept))
         parts = kept or parts[:1]
+        parts = add_missing_writes(parts, tree, node, workspace, log)
 
         if len(parts) == 1 or force:
             concrete = [p for p in parts if p["kind"] != "subtask"]
-            if len(parts) == 1 and concrete and apply_part(node, concrete[0]):
+            if len(parts) == 1 and concrete and apply_part(node, concrete[0], workspace):
                 log(f"  step  {node.id}: {describe(node)}")
                 return
             force = True  # one vague part, or a forced node: ask for one concrete step
@@ -87,12 +105,12 @@ def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: S
         node.kind = GROUP
         for p in parts:
             child = tree.add_child(node, p["title"], p["goal"], p["done_when"])
-            if p["kind"] != "subtask" and not apply_part(child, p):
+            if p["kind"] != "subtask" and not apply_part(child, p, workspace):
                 child.kind = "unexpanded"  # concrete but incomplete: plan it on its own turn
         log(f"  split {node.id} -> " + " | ".join(
             f"{tree.nodes[c].title} [{tree.nodes[c].action or 'subtask'}]" for c in node.children))
         return
-    guess_leaf(node)
+    guess_leaf(node, workspace)
     log(f"  decide {node.id}: no usable plan from the model, guessed one step: {node.action}"
         + (f" {node.path}" if node.path else ""))
 
@@ -103,14 +121,14 @@ FILE_IN_TEXT = re.compile(
 RUN_WORDS = re.compile(r"^\s*(run|execute|install|start|launch|test)\b", re.I)
 
 
-def guess_leaf(node: TaskNode) -> None:
+def guess_leaf(node: TaskNode, workspace=None) -> None:
     """Last resort when the model gives no usable decision: read the task's own words."""
     if RUN_WORDS.search(node.title) or RUN_WORDS.search(node.goal):
         node.kind, node.action = LEAF, "run_command"   # the command is chosen at run time
         return
     # the goal names the file to write more precisely than the title does
     m = FILE_IN_TEXT.search(node.goal) or FILE_IN_TEXT.search(node.title)
-    path = safe_path(m.group(0)) if m else None
+    path = safe_path(strip_workspace(m.group(0), workspace)) if m else None
     if path:
         node.kind, node.action, node.path = LEAF, "write_file", path
         return
@@ -207,16 +225,46 @@ def to_parts(data, node: TaskNode) -> list[dict] | None:
     return out or None
 
 
-def apply_part(node: TaskNode, part: dict) -> bool:
-    return _apply_leaf(node, {**part, "action": part["kind"]})
+def apply_part(node: TaskNode, part: dict, workspace=None) -> bool:
+    return _apply_leaf(node, {**part, "action": part["kind"]}, workspace)
 
 
-def _apply_leaf(node: TaskNode, data: dict) -> bool:
+SCRIPT_IN_COMMAND = re.compile(r"[\w./\\:-]+\.(?:py|js|mjs|cjs|ts|sh|ps1|rb|php|pl)\b", re.I)
+
+
+def add_missing_writes(parts: list[dict], tree: TaskTree, node: TaskNode, workspace,
+                       log=print) -> list[dict]:
+    """A command that runs a script no step writes always fails. Seen with qwen2.5-coder:3b:
+    "create grades.csv | run python average_grade.py" with no step writing the script.
+    Add the write step right before the command."""
+    written = {n.path for n in tree.walk() if n.path}
+    out = []
+    for p in parts:
+        if p["kind"] == "write_file":
+            written.add(safe_path(strip_workspace(p.get("path"), workspace)) or "")
+        elif p["kind"] == "run_command":
+            for m in SCRIPT_IN_COMMAND.finditer(str(p.get("command") or "")):
+                f = safe_path(strip_workspace(m.group(0), workspace))
+                if not f or f in written or (workspace and (Path(workspace) / f).exists()):
+                    continue
+                written.add(f)
+                log(f"  decide {node.id}: `{p['command']}` runs {f}, which no step writes; "
+                    "adding a step that writes it")
+                out.append({"kind": "write_file", "title": f"Write {f}"[:60],
+                            "goal": (f"Write {f}, which `{p['command']}` runs. It must: "
+                                     f"{p['goal']} Whole task: {node.goal}")[:1200],
+                            "done_when": f"{f} exists and `{p['command']}` works",
+                            "path": f, "command": "", "profile": ""})
+        out.append(p)
+    return out
+
+
+def _apply_leaf(node: TaskNode, data: dict, workspace=None) -> bool:
     action = str(data.get("action") or "").strip().lower()
     if action not in ACTIONS:
         return False
     if action == "write_file":
-        path = safe_path(data.get("path", ""))
+        path = safe_path(strip_workspace(data.get("path", ""), workspace))
         if not path:
             return False
         node.path = path

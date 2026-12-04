@@ -179,3 +179,36 @@ def test_dangerous_command_warnings():
     assert "deletes files recursively" in warnings_for("Remove-Item dist -Recurse -Force")
     assert "changes git history or a remote" in warnings_for("git push origin main")
     assert warnings_for("npm install") == []
+
+
+def test_script_that_a_command_runs_gets_a_write_step(tmp_path):
+    """Seen with real qwen2.5-coder:3b: 'create grades.csv | run python average_grade.py'
+    with no step that writes average_grade.py, so the run could never succeed."""
+    def model(tag, system, user):
+        assert tag == "decide.root"
+        return json.dumps({"parts": [
+            {"kind": "write_file", "title": "Create grades.csv", "goal": "Sample data", "path": "grades.csv"},
+            {"kind": "run_command", "title": "Run the Python script", "goal": "Print the average",
+             "command": "python average_grade.py"}]})
+
+    out = tmp_path / "run"
+    llm = LoggingBackend(ScriptedBackend(model), Paths(out).logs, 8192)
+    assert cli.cmd_plan(args_for(out), llm=llm) == 0
+    t = TaskTree.load(Paths(out).tree)
+    steps = [(t.nodes[c].action, t.nodes[c].path or t.nodes[c].command) for c in t.root.children]
+    assert steps == [("write_file", "grades.csv"), ("write_file", "average_grade.py"),
+                     ("run_command", "python average_grade.py")]
+
+
+def test_paths_that_name_the_workspace_are_made_relative(tmp_path):
+    """Seen with real qwen2.5-coder:3b: a fix step copied the workspace location from the
+    error message and wrote runs/a/workspace/average_grade.py inside the workspace."""
+    from orchestrator.core.decompose import safe_path, strip_workspace
+    ws = tmp_path / "runs" / "a" / "workspace"
+    assert strip_workspace("runs/a/workspace/average_grade.py", ws) == "average_grade.py"
+    assert strip_workspace(r"runs\a\workspace\src\x.py", ws) == "src/x.py"
+    # error messages show Windows paths with doubled backslashes
+    assert strip_workspace(str(ws.resolve()).replace("\\", "\\\\") + r"\\avg.py", ws) == "avg.py"
+    assert strip_workspace("workspace/avg.py", ws) == "avg.py"
+    assert strip_workspace("src/app.py", ws) == "src/app.py"
+    assert safe_path(strip_workspace(str(ws.resolve()) + "/avg.py", ws)) == "avg.py"
