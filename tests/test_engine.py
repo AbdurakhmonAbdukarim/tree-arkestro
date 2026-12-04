@@ -257,3 +257,30 @@ def test_parts_repeating_another_part_of_the_same_reply_are_dropped(tmp_path):
     assert [t.nodes[c].title for c in t.root.children] == [
         "Project Plan", "Create User Schema", "Create Lesson Schema",
         "Write average_grade.py", "Run average_grade.py"]
+
+
+def test_a_part_that_is_a_profile_job_goes_to_the_profile(tmp_path):
+    """Seen with real qwen2.5-coder:3b for 'write a hello world, then a user crud service':
+    the CRUD service became one placeholder file. The root itself (two jobs) must not go
+    to the profile; the CRUD part must."""
+    from orchestrator.profiles.fastapi_crud import matches
+    assert not matches("write a hello world, then a user crud service")
+    assert matches("user crud service")
+
+    def model(tag, system, user):
+        assert tag == "decide.root"
+        return json.dumps({"parts": [
+            {"kind": "write_file", "title": "Create a new Python file for the hello world",
+             "goal": "print('Hello, World!')", "path": "src/hello_world.py"},
+            {"kind": "write_file", "title": "Create a new Python file for the user CRUD service",
+             "goal": "# Placeholder for user CRUD", "path": "src/user_crud.py"}]})
+
+    out = tmp_path / "run"
+    llm = LoggingBackend(ScriptedBackend(model), Paths(out).logs, 8192)
+    req = "write a hello world, then a user crud service"
+    assert cli.cmd_plan(args_for(out, request=req), llm=llm) == 0
+    t = TaskTree.load(Paths(out).tree)
+    hello, crud = (t.nodes[c] for c in t.root.children)
+    assert (hello.action, hello.path) == ("write_file", "src/hello_world.py")
+    assert (crud.action, crud.profile) == ("profile", "fastapi_crud")
+    assert req in crud.goal

@@ -70,6 +70,15 @@ def profiles_text() -> str:
     return prompts.PROFILE_LINE.format(lines=lines) if PROFILES else ""
 
 
+def matching_profile(text: str) -> str | None:
+    """A profile whose matches() says this task is plainly its job (small models do not
+    pick profiles reliably)."""
+    for name, mod in PROFILES.items():
+        if getattr(mod, "matches", None) and mod.matches(text):
+            return name
+    return None
+
+
 def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: Settings,
               log=print) -> None:
     """Ask for the concrete parts of this node.
@@ -78,11 +87,11 @@ def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: S
     several parts      -> a group; concrete parts become steps at once (never re-planned),
                           "subtask" parts stay unexpanded and are planned on their own turn
     """
-    for name, mod in PROFILES.items():
-        if getattr(mod, "matches", None) and mod.matches(node.goal):
-            node.kind, node.action, node.profile, node.path = LEAF, "profile", name, "backend"
-            log(f"  step  {node.id}: {describe(node)} (the task matches this profile)")
-            return
+    name = matching_profile(node.goal)
+    if name:
+        node.kind, node.action, node.profile, node.path = LEAF, "profile", name, "backend"
+        log(f"  step  {node.id}: {describe(node)} (the task matches this profile)")
+        return
     force = node.depth >= cfg.max_depth
     others = other_steps(tree, node)
     background = ""
@@ -129,6 +138,14 @@ def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: S
         node.kind = GROUP
         for p in parts:
             child = tree.add_child(node, p["title"], p["goal"], p["done_when"])
+            name = matching_profile(f"{p['title']}. {p['goal']}")
+            if name:
+                # Seen with real qwen2.5-coder:3b: "user crud service" became one placeholder
+                # file. A part that is plainly a profile's job goes to the profile, with the
+                # user's own words, since the model's goal for it may be a stub.
+                child.goal = f"{p['title']}: {p['goal']}\nFrom the request: {tree.root.goal}"
+                child.kind, child.action, child.profile, child.path = LEAF, "profile", name, "backend"
+                continue
             if p["kind"] != "subtask" and not apply_part(child, p, workspace):
                 child.kind = "unexpanded"  # concrete but incomplete: plan it on its own turn
         log(f"  split {node.id} -> " + " | ".join(

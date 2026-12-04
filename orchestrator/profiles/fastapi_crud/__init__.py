@@ -20,11 +20,13 @@ DESCRIPTION = ("builds a complete Python FastAPI + SQLAlchemy CRUD REST backend 
 
 
 CRUD_WORDS = re.compile(r"\bcrud\b", re.I)
-API_WORDS = re.compile(r"\b(api|rest|backend|endpoints?)\b", re.I)
-# other stacks, or work beyond a backend: let the planner split it instead
+API_WORDS = re.compile(r"\b(api|rest|backend|endpoints?|service|server)\b", re.I)
+# other stacks, or work beyond a backend: let the planner split it instead. Words that
+# sequence several jobs ("write a hello world, then a user crud service") count too.
 NOT_THIS = re.compile(r"\b(react|vue|angular|svelte|frontend|front-end|mobile|android|ios|flutter|"
                       r"html|spring|java|kotlin|node|express|nestjs|django|flask|go|golang|rust|"
-                      r"php|laravel|rails|ruby|dotnet|deploy|docker|kubernetes)\b", re.I)
+                      r"php|laravel|rails|ruby|dotnet|deploy|docker|kubernetes|"
+                      r"then|first|also|afterwards|finally)\b", re.I)
 
 
 def matches(goal: str) -> bool:
