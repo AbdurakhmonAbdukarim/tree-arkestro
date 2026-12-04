@@ -6,6 +6,7 @@ required names come from the stack, and a generated smoke test checks the result
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from .contracts import Contracts
@@ -16,6 +17,20 @@ from .verifier import Verifier, verify_and_fix
 
 DESCRIPTION = ("builds a complete Python FastAPI + SQLAlchemy CRUD REST backend (models, "
                "schemas, CRUD functions, routers, tests) from a description of the data entities")
+
+
+CRUD_WORDS = re.compile(r"\bcrud\b", re.I)
+API_WORDS = re.compile(r"\b(api|rest|backend|endpoints?)\b", re.I)
+# other stacks, or work beyond a backend: let the planner split it instead
+NOT_THIS = re.compile(r"\b(react|vue|angular|svelte|frontend|front-end|mobile|android|ios|flutter|"
+                      r"html|spring|java|kotlin|node|express|nestjs|django|flask|go|golang|rust|"
+                      r"php|laravel|rails|ruby|dotnet|deploy|docker|kubernetes)\b", re.I)
+
+
+def matches(goal: str) -> bool:
+    """True when the task is plainly "a CRUD API" and nothing else. A small model does not
+    pick the profile reliably (seen with qwen2.5-coder:3b), so such a node goes to it directly."""
+    return bool(CRUD_WORDS.search(goal) and API_WORDS.search(goal) and not NOT_THIS.search(goal))
 
 
 def run(llm, goal: str, target_dir: Path, state_dir: Path, *, num_ctx: int = 8192,

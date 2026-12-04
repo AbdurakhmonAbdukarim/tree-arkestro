@@ -219,3 +219,17 @@ def test_paths_that_name_the_workspace_are_made_relative(tmp_path):
     assert command_in_workspace(r"python runs\a\workspace\src\x.py --in data/g.csv", ws) == \
         "python src/x.py --in data/g.csv"
     assert command_in_workspace("curl https://example.com/a/b", ws) == "curl https://example.com/a/b"
+
+
+def test_plain_crud_api_goes_to_the_profile_without_asking(tmp_path):
+    """Seen with real qwen2.5-coder:3b: it hand-planned six loose files (no app, no routes)
+    instead of choosing the fastapi_crud profile."""
+    def model(tag, system, user):
+        raise AssertionError("no planning call expected: " + tag)
+
+    out = tmp_path / "run"
+    llm = LoggingBackend(ScriptedBackend(model), Paths(out).logs, 8192)
+    req = "CRUD REST API for User (email unique, full_name) and Lesson (title, published)"
+    assert cli.cmd_plan(args_for(out, request=req), llm=llm) == 0
+    t = TaskTree.load(Paths(out).tree)
+    assert (t.root.action, t.root.profile) == ("profile", "fastapi_crud")

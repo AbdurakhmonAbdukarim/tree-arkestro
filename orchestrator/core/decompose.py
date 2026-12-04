@@ -78,6 +78,11 @@ def decompose(llm: LLMBackend, tree: TaskTree, node: TaskNode, workspace, cfg: S
     several parts      -> a group; concrete parts become steps at once (never re-planned),
                           "subtask" parts stay unexpanded and are planned on their own turn
     """
+    for name, mod in PROFILES.items():
+        if getattr(mod, "matches", None) and mod.matches(node.goal):
+            node.kind, node.action, node.profile, node.path = LEAF, "profile", name, "backend"
+            log(f"  step  {node.id}: {describe(node)} (the task matches this profile)")
+            return
     force = node.depth >= cfg.max_depth
     others = other_steps(tree, node)
     background = ""
